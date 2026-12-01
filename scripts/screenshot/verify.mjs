@@ -25,7 +25,7 @@ export async function verifyWorld(page, { output, url, settle }) {
   await ready()
   assert(resting.equals(await canvas().screenshot()), 'A reduced-motion world must render reproducibly')
   assert.equal(await page.locator('[data-member]').count(), 5)
-  assert.equal(await page.locator('[data-facility]').count(), 9)
+  assert.equal(await page.locator('[data-facility]').count(), 10)
   await fit()
 
   const labels = await page.locator('[data-member] > span:nth-child(2), [data-facility] > span').evaluateAll(elements => elements.map(element => {
@@ -33,12 +33,21 @@ export async function verifyWorld(page, { output, url, settle }) {
     return { opacity: style.opacity, background: style.backgroundColor, border: style.borderTopWidth }
   }))
   assert(labels.every(label => label.opacity === '0' && label.background === 'rgba(0, 0, 0, 0)' && label.border === '0px'), 'Scene labels are hidden and have no text boxes')
-  await page.locator('[data-facility="pool"]').hover()
-  assert.equal(await page.locator('[data-facility="pool"] > span').evaluate(element => getComputedStyle(element).opacity), '1')
+  await page.locator('[data-facility="board"]').hover()
+  assert.equal(await page.locator('[data-facility="board"] > span').evaluate(element => getComputedStyle(element).opacity), '1')
   await capture('hover')
   await page.mouse.move(3, 3)
 
-  for (const [panel, selector, count] of [['feed', '[data-message-kind]', 5], ['workspace', '[data-note-key]', 3], ['tasks', '[data-task-status]', 5]]) {
+  // Clicking the Task Wall facility marker shows live task counts and links directly to the Task Board drawer.
+  await page.locator('[data-facility="board"]').click()
+  await page.locator('[data-world-inspector]').waitFor()
+  await fit()
+  await control('查看任务板', 'Open task board').click()
+  await page.locator('[data-panel="tasks"]').waitFor()
+  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('[data-panel]').count(), 0)
+
+  for (const [panel, selector, count] of [['feed', '[data-message-kind]', 5], ['crew', '[data-crew-node]', 5], ['tasks', '[data-task-status]', 5]]) {
     const button = page.locator(`[data-panel-id="${panel}"]`)
     await button.click()
     const drawer = page.locator(`[data-panel="${panel}"]`)
@@ -51,6 +60,7 @@ export async function verifyWorld(page, { output, url, settle }) {
     assert.equal(await page.locator('[data-panel]').count(), 0)
     assert.equal(await button.evaluate(element => element === document.activeElement), true)
   }
+
   await page.locator('[data-resident="child-1"]').click()
   await page.locator('[data-world-inspector]').waitFor()
   assert.equal(await page.locator('[data-activity-command="pool"]').isDisabled(), true)
@@ -135,7 +145,7 @@ export async function verifyWorld(page, { output, url, settle }) {
   await fit()
   await capture('narrow-resident')
   await page.keyboard.press('Escape')
-  for (const panel of ['feed', 'workspace', 'tasks']) {
+  for (const panel of ['feed', 'crew', 'tasks']) {
     await page.locator(`[data-panel-id="${panel}"]`).click()
     await fit()
     await page.keyboard.press('Escape')
@@ -193,7 +203,7 @@ export async function verifyWorld(page, { output, url, settle }) {
   await page.goto(englishUrl.href, { waitUntil: 'networkidle' })
   await ready()
   await capture('english')
-  console.log('Verified hover-only labels, all team panels, session navigation, orbit and zoom, both floors, day/night, responsive layouts, resident commands, pause, visibility suspension, and WebGL recovery.')
+  console.log('Verified hover-only labels, Task Wall inspector, all team drawers, session navigation, orbit and zoom, both floors, day/dusk/night, responsive layouts, resident commands, pause, visibility suspension, and WebGL recovery.')
 }
 
 export async function benchmarkWorld(page, { url, settle }) {
@@ -233,7 +243,12 @@ export async function benchmarkWorld(page, { url, settle }) {
   await page.evaluate(() => {
     const { team, sessions } = window.teamPreview
     const original = team.getSnapshot()
-    const members = Array.from({ length: 8 }, (_, index) => ({ ...original.members[index % original.members.length], memberId: `bench-${index}`, name: `Resident ${index + 1}` }))
+    const members = Array.from({ length: 8 }, (_, index) => ({
+      ...original.members[index % original.members.length],
+      memberId: `bench-${index}`,
+      name: `Resident ${index + 1}`,
+      fullPath: `Resident ${index + 1}`,
+    }))
     const byId = Object.fromEntries([original.leaderId, ...members.map(member => member.memberId)].map(id => [id, { id, running: false }]))
     sessions.set({ ...sessions.getSnapshot(), byId })
     team.set({ ...original, members })
@@ -251,7 +266,7 @@ export async function verifyChat(page, { output, url, settle }) {
   const originalViewport = page.viewportSize()
   const capture = name => page.locator('#stage').screenshot({ path: `${stem}-${name}.png`, animations: 'disabled' })
   const fit = async () => {
-    const overflow = await page.locator('[data-team-tool], [data-team-presence], [role="dialog"], .chat-preview').evaluateAll(elements =>
+    const overflow = await page.locator('[data-native-tool], [data-team-presence], [role="dialog"], .chat-preview').evaluateAll(elements =>
       elements.filter(element => element.scrollWidth > element.clientWidth + 1).map(element => element.className))
     assert.deepEqual(overflow, [], 'Chat team surfaces must fit their container')
   }
@@ -260,7 +275,7 @@ export async function verifyChat(page, { output, url, settle }) {
   await page.goto(url, { waitUntil: 'networkidle' })
   await page.evaluate(() => document.fonts.ready)
   await settle()
-  assert.equal(await page.locator('[data-team-tool]').count(), 3)
+  assert.equal(await page.locator('[data-native-tool]').count(), 3)
   assert.equal(await page.locator('[data-team-avatar]').count(), 4)
   await fit()
 
@@ -273,20 +288,19 @@ export async function verifyChat(page, { output, url, settle }) {
   assert.equal(await roster().count(), 0)
   assert.equal(await toggle().evaluate(element => element === document.activeElement), true)
 
-  const card = page.locator('[data-team-tool="team_task"]')
-  await card.locator('[aria-expanded]').click()
-  const detailsId = await card.locator('[aria-controls]').getAttribute('aria-controls')
-  assert.equal(await page.locator(`[id="${detailsId}"] pre`).count(), 2)
-  await card.locator('[id] button').click()
-  assert.equal(await page.locator('body').getAttribute('data-inspected'), 'call-team_task')
-  await capture('details')
-  await card.locator('[aria-expanded]').click()
-
   await page.evaluate(() => {
     const { team, sessions } = window.teamPreview
     window.originalTeam = team.getSnapshot()
     const snapshot = team.getSnapshot()
-    team.set({ ...snapshot, members: Array.from({ length: 8 }, (_, index) => ({ ...snapshot.members[index % 4], memberId: `member-${index}`, name: `Teammate ${index + 1}` })) })
+    team.set({
+      ...snapshot,
+      members: Array.from({ length: 8 }, (_, index) => ({
+        ...snapshot.members[index % 4],
+        memberId: `member-${index}`,
+        name: `Teammate ${index + 1}`,
+        fullPath: `Teammate ${index + 1}`,
+      })),
+    })
     sessions.set({ ...sessions.getSnapshot(), byId: { 'member-7': { id: 'member-7', running: true } } })
   })
   assert.match(await toggle().textContent(), /9/)
@@ -296,9 +310,9 @@ export async function verifyChat(page, { output, url, settle }) {
   await fit()
   await capture('full-team')
   await page.keyboard.press('Escape')
-  await page.evaluate(() => { window.teamPreview.team.set({ ...window.originalTeam, members: [] }) })
+  await page.evaluate(() => { window.teamPreview.team.set({ ...window.originalTeam, teamEnabled: false, members: [], tasks: [] }) })
   assert.equal(await page.locator('[data-team-presence]').count(), 0)
-  assert.equal(await page.locator('[data-team-tool]').count(), 3)
+  assert.equal(await page.locator('[data-native-tool]').count(), 3)
 
   await page.goto(url, { waitUntil: 'networkidle' })
   await page.evaluate(() => document.body.toggleAttribute('data-ds-dark-theme'))
@@ -333,5 +347,5 @@ export async function verifyChat(page, { output, url, settle }) {
   await page.setViewportSize(originalViewport)
   await page.keyboard.press('Escape')
   await capture('english')
-  console.log('Verified chat cards, direct member navigation, live status, full roster, disband, details, keyboard focus, both themes, and narrow English/Chinese layouts.')
+  console.log('Verified chat presence, direct member navigation, live status, full roster, empty hide, keyboard focus, both themes, and narrow English/Chinese layouts.')
 }

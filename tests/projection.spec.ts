@@ -1,72 +1,62 @@
 /**
- * The `team` projection unit: the single place the fold runs, and the value the
- * framework serves to the browser.
+ * The `teamActivity` projection unit: registration key, version, summary flag,
+ * fork boundary initialization, wire view caching, and schema validation.
  *
  * @module dsh-team/tests/projection
  */
 
-import { describe, expect, it } from 'vitest'
-import { EMPTY_TEAM_VIEW, type TeamView } from '../src/contract.ts'
-import { teamProjection } from '../src/projection.ts'
-import { testHeader, toolResultEvent, userMessageEvent } from './harness.ts'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { describe, expect, it } from 'vitest'
+import { EMPTY_TEAM_ACTIVITY } from '../src/contract.ts'
+import { teamActivityProjection } from '../src/projection.ts'
+import { codeDispatchEvent, testHeader, toolCallEvent, toolResultEvent, userMessageEvent } from './harness.ts'
 
-const unit = teamProjection(3)
+const unit = teamActivityProjection(3)
 
-describe('teamProjection', () => {
-  it('is registered under the key the client reads, with a stated state version', () => {
-    expect(unit.key).toBe('team')
-    expect(unit.stateVersion).toBe(7)
-    expect(unit.init(testHeader(), SessionLogOffset(0))).toEqual(EMPTY_TEAM_VIEW)
+describe('teamActivityProjection', () => {
+  it('registers under teamActivity with summary disabled and empty initial wire view', () => {
+    expect(unit.key).toBe('teamActivity')
+    expect(unit.stateVersion).toBe(1)
+    expect(unit.wire.summary).toBe(false)
+    const initial = unit.init(testHeader(), SessionLogOffset(0))
+    expect(unit.wire.view(initial)).toBe(EMPTY_TEAM_ACTIVITY)
   })
 
-  it('serves its state as the value: one fold, no second shape to keep in step', () => {
-    const state = unit.apply(unit.init(testHeader(), SessionLogOffset(0)), toolResultEvent({
-      team: 'member-added',
-      member: { memberId: 'child-1', name: 'Alice', relation: 'peer' },
-    }))
-    expect(unit.wire.view(state)).toBe(state)
+  it('keeps wire view reference equality on pending tool calls and publishes on result', () => {
+    const init = unit.init(testHeader(), SessionLogOffset(0))
+    const pending = unit.apply(init, toolCallEvent('c1', 'send_message', { agent: 'atlas', message: 'check' }))
+    expect(unit.wire.view(pending)).toBe(EMPTY_TEAM_ACTIVITY)
+
+    const settled = unit.apply(pending, toolResultEvent('c1', { content: 'ok', time: 123 }))
+    const view = unit.wire.view(settled)
+    expect(view.messages).toEqual([
+      { messageId: 'c1', to: 'atlas', kind: 'message', text: 'check', time: 123 },
+    ])
+    expect(unit.stateSchema.parse(settled)).toEqual(settled)
   })
 
-  it('returns the same state for an event it does not own', () => {
-    const state = unit.init(testHeader(), SessionLogOffset(0))
-    expect(unit.apply(state, toolResultEvent({ tool: 'bash' }))).toBe(state)
+  it('respects inheritedEventCount from forked session init offsets', () => {
+    const init = unit.init(testHeader('fork-1'), SessionLogOffset(1))
+    const first = unit.apply(init, codeDispatchEvent('send_message', { agent: 'a', message: 'inherited' }, 'ok', { seq: 0, time: 1 }))
+    expect(unit.wire.view(first)).toBe(EMPTY_TEAM_ACTIVITY)
+
+    const second = unit.apply(first, codeDispatchEvent('send_message', { agent: 'b', message: 'fresh' }, 'ok', { seq: 1, time: 2 }))
+    expect(unit.wire.view(second).messages.map(m => m.text)).toEqual(['fresh'])
   })
 
-  it('honours the deployment mailbox bound it was built with', () => {
+  it('enforces the configured message bound and validates all message kinds', () => {
     let state = unit.init(testHeader(), SessionLogOffset(0))
-    for (let index = 0; index < 5; index += 1) {
-      state = unit.apply(state, toolResultEvent({
-        team: 'message', messageId: `m${index}`, to: 'child-1', text: `t${index}`,
-      }))
-    }
-    expect(state.messages.map(message => message.messageId)).toEqual(['m2', 'm3', 'm4'])
-  })
+    state = unit.apply(state, codeDispatchEvent('subagent', { name: 'atlas', description: 'start' }, 'started subagent atlas', { time: 1 }))
+    state = unit.apply(state, codeDispatchEvent('send_message', { agent: 'atlas', message: 'm1' }, 'ok', { time: 2 }))
+    state = unit.apply(state, userMessageEvent({ kind: 'agent-message', senderSessionId: 'child-1' } as never, 'm2', 3))
+    state = unit.apply(state, userMessageEvent({ kind: 'subagent-settled', senderSessionId: 'child-1', summary: 'done' } as never, '', 4))
 
-  it('validates the whole served value, including every mailbox kind', () => {
-    let state = unit.apply(unit.init(testHeader(), SessionLogOffset(0)), toolResultEvent({
-      team: 'member-added',
-      member: { memberId: 'child-1', name: 'Alice', relation: 'peer', role: 'reviewer', model: 'x', effort: 'high' },
-    }))
-    state = unit.apply(state, toolResultEvent({
-      team: 'task', task: { taskId: 't1', title: 'ship', status: 'done', assigneeId: 'child-1', note: 'merged' },
-    }))
-    state = unit.apply(state, toolResultEvent({ team: 'message', messageId: 'm1', to: 'child-1', text: 'go' }))
-    state = unit.apply(state, userMessageEvent(
-      { kind: 'subagent-report', senderSessionId: 'child-1' } as never,
-      'reviewed',
-    ))
-    state = unit.apply(state, userMessageEvent(
-      { kind: 'subagent-settled', senderSessionId: 'child-1', summary: 'Alice finished' } as never,
-      '',
-    ))
-
-    expect(state.messages.map(message => message.kind)).toEqual(['message', 'report', 'settled'])
+    const view = unit.wire.view(state)
+    expect(view.messages.map(m => m.kind)).toEqual(['message', 'message', 'settled'])
     expect(unit.stateSchema.parse(state)).toEqual(state)
   })
 
-  it('refuses a cached state that no longer matches the served shape', () => {
-    const broken = { ...EMPTY_TEAM_VIEW, members: [{ memberId: 'child-1', name: 'Alice' }] } as unknown as TeamView
-    expect(() => unit.stateSchema.parse(broken)).toThrow()
+  it('rejects malformed cached projection states', () => {
+    expect(() => unit.stateSchema.parse({ messages: [{ messageId: 123 }] })).toThrow()
   })
 })

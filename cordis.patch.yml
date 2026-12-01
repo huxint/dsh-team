@@ -1,32 +1,15 @@
-# The dsh-team bundle patch: one row over whatever base layer the profile
-# composes. The package is its own bundle, so `dsh plugin add link:<path>`
-# both installs and activates it — there is no separate bundle package to
-# keep in step.
+# The dsh-team bundle patch: one lightweight row over whatever base layer the
+# profile composes. The package is its own bundle, so `dsh plugin add link:<path>`
+# both installs and activates it.
 #
-# The row needs `@deepseek-ai/dsh-subagent` (with a continuable provider, e.g.
-# `subagent-spawn-in-process`), `dsh-session-projection`, and session
-# persistence — all present in `@deepseek-ai/dsh-base`.
-#
-# The virtual workspaces additionally need a mounted `storage-domain` form
-# (`@deepseek-ai/dsh-web-app` composes one). Without it the team keeps
-# everything else and `team_note` / `team_board` are simply never registered.
+# Built directly on DeepSeek Harness 0.2.2's native `@deepseek-ai/dsh-agent-team`
+# and `@deepseek-ai/dsh-subagent` runtime: registers the read-only `teamActivity`
+# mailbox projection, the `/agent-teams` shortcut command, and the browser voxel
+# world + live presence UI.
 
 - insert:
-    - id: team
+    - id: team-world
       name: 'dsh-team'
       config:
-        # `ctx.subagents` provider that materializes teammates.
-        provider: spawn
-        # Live roster ceiling per leader session.
-        maxTeammates: 8
-        # Mailbox rows kept in the durable fold and shown on the stage.
+        # Recent inter-agent messages kept in the durable `teamActivity` projection.
         maxRecentMessages: 50
-        # How far one teammate-to-teammate conversation may relay; reaching
-        # the leader is never counted and never refused.
-        maxChainHops: 4
-        # Messages one ordered member pair may exchange inside one conversation.
-        maxChainRoundTrips: 2
-        # Notes one workspace area (the shared board, or one private pad) holds.
-        maxWorkspaceEntries: 32
-        # Longest single note body.
-        maxNoteChars: 4000

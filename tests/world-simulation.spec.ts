@@ -27,7 +27,7 @@ describe('resident activities', () => {
     expect(world.residents.get('worker')).toMatchObject({ position: start, motion: 'work', activity: 'work' })
   })
 
-  it.each<Activity>(['pool', 'sea', 'run', 'snack', 'relax', 'lookout', 'play', 'garden', 'camp', 'read'])('reaches %s through a continuous route', activity => {
+  it.each<Activity>(['board', 'pool', 'sea', 'run', 'snack', 'relax', 'lookout', 'play', 'garden', 'camp', 'read'])('reaches %s through a continuous route', activity => {
     const { world } = atDesks(1)
     const actor = world.residents.get('resident-0')!
     const origin = { ...actor.position }
@@ -125,14 +125,18 @@ describe('resident activities', () => {
     expect(actor.floor).toBe('pool')
   })
 
-  it('brings a message to a free place beside the recipient and returns to work', () => {
+  it('brings a message to a free place beside the recipient, launches a 3D courier arc, and returns to work', () => {
     const world = new WorldSimulation([member('sender', 0, true), member('recipient', 1, true)])
     const sender = world.residents.get('sender')!
     const recipient = world.residents.get('recipient')!
     const home = { ...sender.position }
     world.deliver('sender', 'recipient', 'The review is ready.')
     expect(sender.speech).toBe('The review is ready.')
+    expect(world.couriers).toHaveLength(1)
+    world.step(0.5)
+    expect(world.couriers).toHaveLength(1)
     until(world, () => sender.motion === 'talk')
+    expect(world.couriers).toHaveLength(0)
     expect(distance(sender.position, recipient.position)).toBeGreaterThan(0.65)
     expect(distance(sender.position, recipient.position)).toBeLessThan(2)
     until(world, () => sender.motion === 'work')

@@ -1,7 +1,5 @@
 /**
- * Test doubles for the harness seams dsh-team consumes. Every double is the
- * narrowest thing that satisfies one seam's contract — a fake that grew a
- * behaviour of its own would test itself instead of the plugin.
+ * Narrow test doubles for the `dsh 0.2.2-rc.5` seams `dsh-team` consumes.
  *
  * @module dsh-team/tests/harness
  */
@@ -13,16 +11,8 @@ import type { ContentBlock, MessageSource, UserMessage } from '@deepseek-ai/dsh-
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SessionId as SessionIdType } from '@deepseek-ai/dsh-session'
-import { deliverSubagentPrompt } from '@deepseek-ai/dsh-subagent/internal'
 
-/** One delivery an agent double accepted through its inbox. */
-export interface AcceptedMessage {
-  readonly message: UserMessage
-  readonly target: string
-  readonly wakeup: boolean
-}
-
-/** A live-agent double: identity, header lineage, log, and an inbox recorder. */
+/** A minimal live-agent double: identity, header lineage, log, and steer inbox. */
 export interface FakeAgent {
   readonly id: SessionIdType
   status: 'idle' | 'running'
@@ -31,31 +21,15 @@ export interface FakeAgent {
     events: SessionEvent[]
     snapshotEvents(): readonly SessionEvent[]
   }
-  readonly options: { provider?: string; model?: string; reasoningEffort?: string }
   readonly ctx: Context
-  readonly tools: FakeTools
-  readonly prompt: FakeSystemPrompt
-  readonly received: AcceptedMessage[]
-  /** Messages accepted through `steer` (the command plane's submission path). */
   readonly steered: UserMessage[]
-  send(message: UserMessage, target: string, wakeup: boolean): void
   steer(message: UserMessage): void
-  /** The same double under the seam's own type, for service and tool calls. */
   readonly agent: Agent
 }
 
-/**
- * Build one agent double.
- * @param id - the session id this agent is published under.
- * @param options - lineage (`parent` makes it a teammate) and route overrides.
- * @returns the double, already usable as an `Agent`.
- */
 export function fakeAgent(id: string, options: {
   readonly parent?: string
   readonly status?: 'idle' | 'running'
-  readonly provider?: string
-  readonly model?: string
-  readonly reasoningEffort?: string
   readonly events?: SessionEvent[]
 } = {}): FakeAgent {
   const self: FakeAgent = {
@@ -68,19 +42,8 @@ export function fakeAgent(id: string, options: {
       events: options.events ?? [],
       snapshotEvents() { return this.events },
     },
-    options: {
-      ...options.provider !== undefined ? { provider: options.provider } : {},
-      ...options.model !== undefined ? { model: options.model } : {},
-      ...options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {},
-    },
     ctx: new Context(),
-    tools: new FakeTools(),
-    prompt: new FakeSystemPrompt(),
-    received: [],
     steered: [],
-    send(message, target, wakeup) {
-      this.received.push({ message, target, wakeup })
-    },
     steer(message) {
       this.steered.push(message)
     },
@@ -89,238 +52,10 @@ export function fakeAgent(id: string, options: {
     },
   }
   self.ctx.provide('agent', self.agent)
-  self.ctx.provide('tools', self.tools)
-  self.ctx.provide('systemPrompt', self.prompt)
   return self
 }
 
-/** One `startContinuable` call the subagent double accepted. */
-export interface StartedChild {
-  readonly provider: string
-  readonly label: string
-  readonly parent: Agent
-  readonly prompt: readonly ContentBlock[]
-  readonly persona?: string
-  readonly agentOptions?: Record<string, unknown>
-}
-
-/** One queued delivery the subagent double accepted. */
-export interface FollowupDelivery {
-  readonly parentId: string
-  readonly childId: string
-  readonly content: readonly ContentBlock[]
-  readonly source: MessageSource
-}
-
-/** The `ctx.subagents` double: records every continuable operation. */
-export class FakeSubagents {
-  readonly started: StartedChild[] = []
-  readonly followups: FollowupDelivery[] = []
-  readonly interrupted: string[] = []
-  /** Next child id handed out; the team never chooses one itself. */
-  nextChildId = 'child-1'
-  /** When set, `startContinuable` rejects with it. */
-  failStart: Error | undefined
-  /** Runs while a start is in flight, so a test can observe the composition window. */
-  onStart: ((childId: SessionIdType) => void) | undefined
-  publishChild: ((childId: SessionIdType, parentId: SessionIdType, options?: Record<string, unknown>) => void) | undefined
-
-  async startContinuable(spec: {
-    provider: string
-    label: string
-    request: { parent: Agent; prompt: ContentBlock[]; persona?: string; agentOptions?: Record<string, unknown> }
-    signal: AbortSignal
-  }): Promise<{ childId: SessionIdType; messageId: string }> {
-    if (this.failStart !== undefined) throw this.failStart
-    const childId = SessionId(this.nextChildId)
-    this.started.push({
-      provider: spec.provider,
-      label: spec.label,
-      parent: spec.request.parent,
-      prompt: spec.request.prompt,
-      ...spec.request.persona !== undefined ? { persona: spec.request.persona } : {},
-      ...spec.request.agentOptions !== undefined ? { agentOptions: spec.request.agentOptions } : {},
-    })
-    this.onStart?.(childId)
-    this.publishChild?.(childId, spec.request.parent.id, spec.request.agentOptions)
-    return await Promise.resolve({ childId, messageId: `m-${childId}` })
-  }
-
-  async [deliverSubagentPrompt](
-    parent: Agent,
-    childId: SessionIdType,
-    content: ContentBlock[],
-    source: MessageSource,
-    _signal: AbortSignal,
-  ): Promise<string> {
-    this.followups.push({
-      parentId: parent.id,
-      childId,
-      content,
-      source,
-    })
-    return await Promise.resolve(`m-${this.followups.length}`)
-  }
-
-  interrupt(targetSessionId: SessionIdType): void {
-    this.interrupted.push(targetSessionId)
-  }
-
-}
-
-/** The `ctx.agents` double: a live registry backed by a map. */
-export class FakeAgents {
-  private readonly byId = new Map<string, FakeAgent>()
-
-  constructor(private readonly ctx?: Context) {}
-
-  add(agent: FakeAgent): FakeAgent {
-    this.byId.set(agent.id, agent)
-    this.ctx?.emit('agent/created', { agent: agent.agent, source: 'startup' })
-    return agent
-  }
-
-  remove(id: string): void {
-    const agent = this.byId.get(id)
-    if (agent === undefined) return
-    this.byId.delete(id)
-    this.ctx?.emit('agent/disposed', { agent: agent.agent })
-  }
-
-  get(id: string): Agent | undefined {
-    return this.byId.get(id)?.agent
-  }
-
-  getFake(id: string): FakeAgent | undefined {
-    return this.byId.get(id)
-  }
-
-  list(): Agent[] {
-    return [...this.byId.values()].map(agent => agent.agent)
-  }
-}
-
-/** The `ctx.llm` double: only the model-info read the team validates against. */
-export class FakeLlm {
-  constructor(private readonly efforts: readonly string[]) {}
-
-  async resolveModelInfo(_provider: string, _model: string): Promise<{ reasoning?: { efforts: { id: string }[] } }> {
-    return await Promise.resolve(
-      this.efforts.length === 0 ? {} : { reasoning: { efforts: this.efforts.map(id => ({ id })) } },
-    )
-  }
-}
-
-/** One tool registration a scoped registry double accepted. */
-export interface RegisteredTool {
-  readonly name: string
-  readonly definition: { readonly name: string }
-}
-
-/** The `ctx.tools` double: registration plus exact-disposer semantics. */
-export class FakeTools {
-  readonly registered: RegisteredTool[] = []
-
-  register(definition: { name: string }): () => void {
-    const entry: RegisteredTool = { name: definition.name, definition }
-    this.registered.push(entry)
-    return () => {
-      const index = this.registered.indexOf(entry)
-      if (index >= 0) this.registered.splice(index, 1)
-    }
-  }
-}
-
-/** The `ctx.systemPrompt` double: keeps the section's live text callback. */
-export class FakeSystemPrompt {
-  readonly sections: Array<{ name: string; order: number; text: () => string }> = []
-
-  section(spec: { name: string; order: number; text: () => string }): () => void {
-    this.sections.push(spec)
-    return () => {
-      const index = this.sections.indexOf(spec)
-      if (index >= 0) this.sections.splice(index, 1)
-    }
-  }
-}
-
-/** Sequence numbers are per-log, so one counter per builder call site is enough. */
-let seq = 0
-
-/**
- * Build one `tool/result` event carrying a team fact through `meta`.
- * @param meta - the presentation meta the team tool projected.
- * @param options - `error` marks the call as failed, `time` stamps the row.
- * @returns the committed event.
- */
-export function toolResultEvent(meta: unknown, options: {
-  readonly error?: { name: string; code: string }
-  readonly time?: number
-} = {}): SessionEvent {
-  seq += 1
-  return {
-    type: 'tool/result',
-    seq,
-    time: options.time ?? 1_700_000_000_000 + seq,
-    data: {
-      turn: 1,
-      step: 1,
-      message: { id: `r${seq}`, role: 'user', content: [{ type: 'tool_result', callId: `c${seq}`, content: [] }] },
-      ...options.error !== undefined ? { error: options.error } : {},
-      meta,
-    },
-  } as unknown as SessionEvent
-}
-
-/**
- * Build one `user/message` event as a delivery with the given source.
- * @param source - the durable attribution the delivery carried.
- * @param text - the message text.
- * @param time - epoch ms stamped on the row.
- * @returns the committed event.
- */
-export function userMessageEvent(source: MessageSource, text: string, time?: number): SessionEvent {
-  seq += 1
-  const message = createUserMessage({ content: [{ type: 'text', text }], source })
-  return {
-    type: 'user/message',
-    seq,
-    time: time ?? 1_700_000_000_000 + seq,
-    data: message,
-  } as unknown as SessionEvent
-}
-
-/**
- * Build one `tool/ptc-dispatch` event — the PTC-mode log record of a
- * nested tool call (name + arguments + rendered content, no meta).
- * @param name - the dispatched tool's name.
- * @param args - the sibling-parsed arguments the record carried.
- * @param content - the rendered text or content blocks the tool produced.
- * @param options - `isError` marks the call failed, `time` stamps the row.
- * @returns the committed event.
- */
-export function codeDispatchEvent(name: string, args: Record<string, unknown>, content: string | readonly ContentBlock[], options: {
-  readonly isError?: boolean
-  readonly time?: number
-} = {}): SessionEvent {
-  seq += 1
-  return {
-    type: 'tool/ptc-dispatch',
-    seq,
-    time: options.time ?? 1_700_000_000_000 + seq,
-    data: {
-      rootCallId: 'root-1',
-      parentCallId: 'root-1',
-      subCallId: 'root-1:ptc:' + String(seq),
-      name,
-      arguments: args,
-      isError: options.isError === true,
-      content: typeof content === 'string' ? (content === '' ? [] : [{ type: 'text', text: content }]) : content,
-    },
-  } as unknown as SessionEvent
-}
-
-/** The `ctx.commands` double: keeps every registered definition, exact disposers. */
+/** The `ctx.commands` double: keeps every registered definition with exact disposers. */
 export class FakeCommands {
   readonly registered: CommandDefinition[] = []
 
@@ -333,15 +68,126 @@ export class FakeCommands {
   }
 }
 
-/** A tool execution context double: the acting agent plus a live signal. */
-export function fakeExec(agent: FakeAgent): { agent: Agent; signal: AbortSignal } {
-  return { agent: agent.agent, signal: new AbortController().signal }
+/** The `ctx.agentTeams` double matching native `@deepseek-ai/dsh-agent-team`. */
+export class FakeAgentTeams {
+  readonly enabled = new Set<string>()
+  readonly calls: Array<{ readonly agentId: string; readonly enabled: boolean }> = []
+  failSetEnabled: Error | undefined
+
+  isEnabled(agent: Agent): boolean {
+    return this.enabled.has(agent.id)
+  }
+
+  async setEnabled(agent: Agent, next: boolean): Promise<boolean> {
+    this.calls.push({ agentId: agent.id, enabled: next })
+    if (this.failSetEnabled !== undefined) throw this.failSetEnabled
+    if (next) this.enabled.add(agent.id)
+    else this.enabled.delete(agent.id)
+    return await Promise.resolve(next)
+  }
 }
 
-/**
- * One session header, handed to a projection unit's `init`. The team shape
- * starts empty for every session, so the double carries nothing but identity.
- */
-export function testHeader(id = 'session-1'): SessionHeader {
-  return { version: 4, id: SessionId(id), createdAt: 1_700_000_000_000, isSeeded: false }
+let seq = 0
+
+/** Reset synthetic sequence numbers for tests that assert exact fork boundaries. */
+export function resetSeq(start = 0): void {
+  seq = start
+}
+
+/** Build one `tool/call` event for a native subagent/message tool invocation. */
+export function toolCallEvent(
+  callId: string,
+  name: string,
+  args: Record<string, unknown>,
+  options: { readonly time?: number; readonly seq?: number } = {},
+): SessionEvent {
+  const n = options.seq ?? ++seq
+  return {
+    type: 'tool/call',
+    seq: n,
+    time: options.time ?? 1_700_000_000_000 + n,
+    data: {
+      turn: 1,
+      step: 1,
+      callId,
+      name,
+      arguments: args,
+    },
+  } as unknown as SessionEvent
+}
+
+/** Build one `tool/result` event carrying callId, content, meta, and optional error. */
+export function toolResultEvent(
+  callId: string,
+  options: {
+    readonly content?: string | readonly ContentBlock[]
+    readonly meta?: unknown
+    readonly error?: { name: string; code: string }
+    readonly time?: number
+    readonly seq?: number
+  } = {},
+): SessionEvent {
+  const n = options.seq ?? ++seq
+  const blocks: readonly ContentBlock[] = options.content === undefined
+    ? []
+    : typeof options.content === 'string'
+      ? [{ type: 'text', text: options.content }]
+      : options.content
+  return {
+    type: 'tool/result',
+    seq: n,
+    time: options.time ?? 1_700_000_000_000 + n,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { id: `r${n}`, role: 'user', content: [{ type: 'tool_result', callId, content: blocks }] },
+      ...(options.error !== undefined ? { error: options.error } : {}),
+      ...(options.meta !== undefined ? { meta: options.meta } : {}),
+    },
+  } as unknown as SessionEvent
+}
+
+/** Build one `user/message` event with an arbitrary durable `MessageSource`. */
+export function userMessageEvent(source: MessageSource, text: string, time?: number, explicitSeq?: number): SessionEvent {
+  const n = explicitSeq ?? ++seq
+  const message = createUserMessage({ content: [{ type: 'text', text }], source })
+  return {
+    type: 'user/message',
+    seq: n,
+    time: time ?? 1_700_000_000_000 + n,
+    data: message,
+  } as unknown as SessionEvent
+}
+
+/** Build one `tool/ptc-dispatch` event (PTC-mode nested tool call record). */
+export function codeDispatchEvent(
+  name: string,
+  args: Record<string, unknown>,
+  content: string | readonly ContentBlock[],
+  options: {
+    readonly isError?: boolean
+    readonly time?: number
+    readonly seq?: number
+  } = {},
+): SessionEvent {
+  const n = options.seq ?? ++seq
+  return {
+    type: 'tool/ptc-dispatch',
+    seq: n,
+    time: options.time ?? 1_700_000_000_000 + n,
+    data: {
+      rootCallId: 'root-1',
+      parentCallId: 'root-1',
+      subCallId: `root-1:ptc:${n}`,
+      name,
+      arguments: args,
+      isError: options.isError === true,
+      content: typeof content === 'string' ? (content === '' ? [] : [{ type: 'text', text: content }]) : content,
+    },
+  } as unknown as SessionEvent
+}
+
+/** Minimal session header handed to a projection unit's `init`. */
+export function testHeader(id = 'session-1', extra: Record<string, unknown> = {}): SessionHeader {
+  return { version: 4, id: SessionId(id), createdAt: 1_700_000_000_000, isSeeded: false, ...extra } as SessionHeader
 }

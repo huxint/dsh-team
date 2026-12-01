@@ -1,11 +1,28 @@
+import type { TeamTaskView } from '../../contract.ts'
+import { appearance } from './appearance.ts'
 import {
   deskStation, distance, FACILITIES, FLOOR_HEIGHT, LIFT, point, POOL_LEVEL, SEA_LEVEL,
   type Activity, type Floor, type Position, type Station, type Travel, type Waypoint,
-} from './layout.ts'
+} from './blueprint.ts'
 import { Navigation } from './navigation.ts'
 
-export interface WorldMember { id: string; name: string; seat: number; running: boolean; task: string; role: string }
+export type WorldMemberMode = 'leader' | 'continuable' | 'one-shot' | 'external' | 'unknown'
+
+export interface WorldMember {
+  readonly id: string
+  readonly name: string
+  readonly seat: number
+  readonly running: boolean
+  readonly task: string
+  readonly role: string
+  readonly fullPath?: string
+  readonly completed?: boolean
+  readonly depth?: number
+  readonly mode?: WorldMemberMode
+}
+
 export type Motion = Activity | Travel | 'waiting' | 'talk'
+
 export interface Resident {
   member: WorldMember
   position: Position
@@ -37,10 +54,21 @@ export interface Elevator {
   elapsed: number
 }
 
-const LEISURE: readonly Activity[] = ['relax', 'snack', 'pool', 'run', 'sea', 'lookout', 'play', 'garden', 'camp', 'read']
+/** A visible 3D message packet arcing between two residents in real time. */
+export interface Courier {
+  readonly id: number
+  readonly from: Position
+  readonly to: Position
+  readonly color: string
+  elapsed: number
+  readonly duration: number
+}
+
+const LEISURE: readonly Activity[] = ['relax', 'snack', 'pool', 'run', 'sea', 'lookout', 'play', 'garden', 'camp', 'read', 'board']
 const WALK_SPEED = 1.25
 const SWIM_SPEED = 0.85
 const AUTO_BREAK_SECONDS = 24
+const COURIER_DURATION = 1.65
 
 function seed(id: string): number {
   let hash = 2166136261
@@ -66,8 +94,10 @@ function move(position: Position, target: Position, amount: number): boolean {
 export class WorldSimulation {
   readonly residents = new Map<string, Resident>()
   readonly elevator: Elevator = { y: 0, doors: 1, phase: 'idle', passenger: undefined, from: 0, to: 0, elapsed: 0 }
+  readonly couriers: Courier[] = []
   navigation!: Navigation
   stations: readonly Station[] = []
+  tasks: readonly TeamTaskView[] = []
   seconds = 0
   hour = 10.5
   cycle = true
@@ -77,9 +107,18 @@ export class WorldSimulation {
   private readonly homeSlots = new Map<string, number>()
   private readonly homes = new Map<string, Station>()
   private readonly crossings = new Map<string, string>()
+  private nextCourierId = 1
 
   constructor(members: readonly WorldMember[] = []) {
     this.setMembers(members)
+  }
+
+  setTasks(tasks: readonly TeamTaskView[]): void {
+    this.tasks = tasks
+  }
+
+  homeOf(id: string): Station | undefined {
+    return this.homes.get(id)
   }
 
   setMembers(members: readonly WorldMember[]): void {
@@ -98,11 +137,13 @@ export class WorldSimulation {
         while (occupied.has(slot)) slot += 1
         this.homeSlots.set(member.id, slot)
       }
-      const deskCount = Math.ceil(Math.max(0, ...[...this.homeSlots.values()].map(slot => slot + 1)) / 9) * 9
+      const deskCount = Math.max(9, Math.ceil(Math.max(0, ...[...this.homeSlots.values()].map(slot => slot + 1)) / 9) * 9)
       const desks = Array.from({ length: deskCount }, (_, index) => deskStation(index))
       for (const [id, slot] of this.homeSlots) this.homes.set(id, desks[slot]!)
       const visits = desks.map((desk): Station => ({
-        ...desk, id: `visit-${desk.id}`, activity: 'lookout',
+        ...desk,
+        id: `visit-${desk.id}`,
+        activity: 'lookout',
         position: point(desk.position.x + 1.18, 0, desk.position.z + 0.15),
         approach: point(desk.position.x + 1.18, 0, desk.position.z + 0.15),
       }))
@@ -133,14 +174,28 @@ export class WorldSimulation {
         return
       }
       const home = this.homes.get(member.id)!
-      const destination = member.running ? home : this.available(LEISURE[(member.seat + LEISURE.length) % LEISURE.length]!, member.id) ?? home
+      const destination = member.running
+        ? home
+        : this.available(LEISURE[(member.seat + LEISURE.length) % LEISURE.length]!, member.id) ?? home
       const phase = seed(member.id) % 1000 / 1000 * Math.PI * 2
       const actor: Resident = {
-        member, position: { ...destination.position }, floor: destination.floor,
-        facing: destination.facing, motion: destination.activity, activity: destination.activity,
-        destination, route: [], routeIndex: 0, elapsed: 0, phase,
+        member,
+        position: { ...destination.position },
+        floor: destination.floor,
+        facing: destination.facing,
+        motion: destination.activity,
+        activity: destination.activity,
+        destination,
+        route: [],
+        routeIndex: 0,
+        elapsed: 0,
+        phase,
         nextActivity: this.seconds + AUTO_BREAK_SECONDS + seed(member.id) % 17,
-        pending: undefined, speech: undefined, speechUntil: 0, delivery: false, waitingAt: undefined,
+        pending: undefined,
+        speech: undefined,
+        speechUntil: 0,
+        delivery: false,
+        waitingAt: undefined,
         transport: member.seat % 2 === 0 ? 'stairs' : 'elevator',
       }
       this.residents.set(member.id, actor)
@@ -173,6 +228,16 @@ export class WorldSimulation {
     sender.speechUntil = this.seconds + 12
     recipient.speech = '···'
     recipient.speechUntil = this.seconds + 12
+    // Launch a visible 3D message courier arc across the island regardless of floor/busy state
+    this.couriers.push({
+      id: this.nextCourierId++,
+      from: point(sender.position.x, sender.position.y + 1.55, sender.position.z),
+      to: point(recipient.position.x, recipient.position.y + 1.55, recipient.position.z),
+      color: appearance(sender.member.seat).shirt,
+      elapsed: 0,
+      duration: COURIER_DURATION,
+    })
+    if (this.couriers.length > 8) this.couriers.shift()
     if (this.transferring(sender) || sender.floor !== 'ground' || recipient.destination.activity !== 'work') return
     const meeting = this.stations.find(station => station.id === `visit-${recipient.destination.id}`)
     if (meeting && this.send(sender, meeting)) {
@@ -195,6 +260,11 @@ export class WorldSimulation {
   private advance(dt: number): void {
     this.seconds += dt
     if (this.cycle) this.hour = (this.hour + dt / 20) % 24
+    for (let i = this.couriers.length - 1; i >= 0; i -= 1) {
+      const courier = this.couriers[i]!
+      courier.elapsed += dt
+      if (courier.elapsed >= courier.duration) this.couriers.splice(i, 1)
+    }
     const carried = this.elevator.passenger ?? this.liftQueue[0]
     this.advanceElevator(dt)
     for (const actor of this.residents.values()) {
@@ -300,7 +370,10 @@ export class WorldSimulation {
     let blocked = false
     for (const other of this.residents.values()) {
       if (other === actor || Math.abs(other.position.y - actor.position.y) > 0.35) continue
-      if (distance(desired, other.position) < 0.5 && distance(desired, other.position) < distance(actor.position, other.position)) { blocked = true; break }
+      if (distance(desired, other.position) < 0.5 && distance(desired, other.position) < distance(actor.position, other.position)) {
+        blocked = true
+        break
+      }
     }
     if (!blocked) return false
     const heading = Math.atan2(next.x - actor.position.x, next.z - actor.position.z)

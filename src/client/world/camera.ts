@@ -1,8 +1,8 @@
 import { OrthographicCamera, Vector3 } from 'three'
-import { TRAY, type Position } from './layout.ts'
+import { PLINTH, type Position } from './blueprint.ts'
 
 export const CAMERA_LIMITS = { minZoom: 0.65, maxZoom: 8, minPolar: 0.22, maxPolar: 1.27 } as const
-const TARGET = new Vector3(4, 0.2, -0.15)
+const TARGET = new Vector3(4, 0.6, -0.55)
 
 export class WorldCamera {
   readonly camera = new OrthographicCamera(-20, 20, 12, -12, 0.1, 180)
@@ -22,11 +22,11 @@ export class WorldCamera {
     const aspect = width / height
     if (this.resting) this.place()
     let horizontal = 0
-    for (const side of [-1, 1]) for (const z of [TRAY.minZ, TRAY.maxZ]) {
-      const corner = new Vector3(this.centerX + side * this.span / 2, -2, z).applyMatrix4(this.camera.matrixWorldInverse)
+    for (const side of [-1, 1]) for (const z of [PLINTH.minZ, PLINTH.maxZ]) {
+      const corner = new Vector3(this.centerX + side * this.span / 2, -2.1, z).applyMatrix4(this.camera.matrixWorldInverse)
       horizontal = Math.max(horizontal, Math.abs(corner.x))
     }
-    const halfHeight = Math.max(12.4, horizontal * 1.07 / aspect)
+    const halfHeight = Math.max(13.0, horizontal * 1.08 / aspect)
     this.camera.left = -halfHeight * aspect
     this.camera.right = halfHeight * aspect
     this.camera.top = halfHeight

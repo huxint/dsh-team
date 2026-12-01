@@ -1,7 +1,7 @@
 {
   "name": "dsh-team",
-  "version": "0.2.10",
-  "description": "Agent teams for DeepSeek Harness: named long-lived teammates over ctx.subagents, a shared task list, a member-to-member mailbox, virtual workspaces, and an interactive voxel world in the conversation view",
+  "version": "0.3.0",
+  "description": "Interactive voxel island world and live team presence for DeepSeek Harness native Agent Teams and subagent trees",
   "license": "MIT",
   "author": "huxint",
   "repository": {

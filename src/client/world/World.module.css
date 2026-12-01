@@ -12,7 +12,7 @@
   min-height: 0;
   overflow: hidden;
   color: var(--world-ink);
-  background: #dfeae4;
+  background: #d6e6e4;
   border: 1px solid var(--team-line);
   border-radius: 17px;
 }
@@ -147,4 +147,13 @@
 .transport button[aria-pressed='true'] { color: var(--world-green); background: var(--world-line); }
 .transport .tip { left: auto; right: 0; transform: none; }
 .memberRole { margin: 10px 0 0; font-size: 9px; color: var(--world-muted); line-height: 1.6; overflow-wrap: anywhere; }
+.boardStats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 14px; }
+.boardStats span { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 4px; border: 1px solid var(--world-line); border-radius: 8px; font-size: 9px; color: var(--world-muted); }
+.boardStats strong { font: 600 13px/1.2 ui-monospace, monospace; color: var(--world-ink); }
+.boardStats span[data-col='pending'] strong { color: #c78b2e; }
+.boardStats span[data-col='in_progress'] strong { color: #2f998c; }
+.boardStats span[data-col='completed'] strong { color: #4f9e71; }
+.world[data-night='true'] .boardStats span[data-col='pending'] strong { color: #f4c16e; }
+.world[data-night='true'] .boardStats span[data-col='in_progress'] strong { color: #6ad7c8; }
+.world[data-night='true'] .boardStats span[data-col='completed'] strong { color: #8adba9; }
 .worldNotice { position: absolute; right: 24px; top: 66px; margin: 0; max-width: calc(100% - 48px); color: var(--world-ink); font-size: 11px; line-height: 1.6; z-index: 6; }

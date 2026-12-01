@@ -1,77 +1,220 @@
 /**
- * The host's team projection drives the world, chat cards, and live roster.
- * Following the leader while a teammate transcript is open keeps all three
- * surfaces current without folding session events again in the browser.
+ * Client entry for `dsh-team`: drives the voxel world and live team presence
+ * directly from DeepSeek Harness 0.2.2's native `subagentCatalog`,
+ * `subagentTiming`, and `agentTeam` projections, enriched by the optional
+ * `teamActivity` mailbox projection.
+ *
+ * @module dsh-team/client
  */
+
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISessions, SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { TeamProjection } from '@deepseek-ai/dsh-agent-team/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
+import type { SubagentAddress, SubagentCatalogEntry, SubagentTimingProjection } from '@deepseek-ai/dsh-subagent/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
-import type { TeamView } from '../contract.ts'
+import type {} from '../types.ts'
+import type { TeamActivityView, TeamMemberView, TeamMessageView, TeamTaskView } from '../contract.ts'
 import { TeamStage, type TeamInjected, type TeamPanelState } from './TeamStage.tsx'
 import { ComposerAway } from './composer.tsx'
 import { TeamPresence } from './TeamPresence.tsx'
-import { TEAM_TOOLS, TeamToolCard } from './TeamToolCard.tsx'
 import { en, NS, zh, type TeamKey } from './locales.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
-    /** Agent-team stage copy. */
+    /** Agent-team voxel world and presence copy. */
     team: TeamKey
   }
 }
 
-/** Required services: slots, session data, locale, and UI navigation. */
+/** Required browser services: slots, sessions, locale, and UI workspace navigation. */
 export const inject = ['slots', 'sessions', 'locale', 'uiWorkspace']
 
-/** No session in view, or a session with no team. */
-const EMPTY: TeamPanelState = { members: [], tasks: [], messages: [], board: [] }
+/** No session in view, or a standalone session with no team/subagents. */
+const EMPTY: TeamPanelState = {
+  teamEnabled: false,
+  members: [],
+  tasks: [],
+  messages: [],
+}
 
-/** View-ring position: after the shipped chat and trajectory tabs. */
+/** View-ring position: right after the built-in Chat and Trajectory tabs. */
 const VIEW_ORDER = 20
 
 /**
- * Chain position of the empty composer: tried after everything else, so a
- * pending approval — or any other takeover — keeps the seat and the blocked
- * agent can still be answered from this tab.
+ * Chain position of the empty composer: tried after approval/question takeovers
+ * so pending interactions remain answerable while the world tab is open.
  */
 const COMPOSER_LAST = 100
 
-/** Project one session's folded team value into the stage state. */
-function panelState(leaderId: SessionId, currentId: SessionId, team: TeamView): TeamPanelState {
-  return {
-    leaderId,
-    currentId,
-    members: team.members,
-    tasks: team.tasks,
-    messages: team.messages,
-    board: team.board,
-    ...team.boardAt !== undefined ? { boardAt: team.boardAt } : {},
+/** Read one session's projection value from either explicit reads or summary hints. */
+function readProjection<K extends 'agentTeam' | 'subagentCatalog' | 'subagentTiming' | 'teamActivity'>(
+  list: SessionListState,
+  id: SessionId,
+  key: K,
+): unknown {
+  const snapshot = list.projectionsBySession[id]
+  if (snapshot !== undefined && key in snapshot.values) return snapshot.values[key]
+  return list.byId[id]?.projectionValues?.[key]
+}
+
+/** Resolve the direct creator of one session without mutating subscriptions. */
+function findDirectParent(
+  sessions: ISessions,
+  list: SessionListState,
+  held: TeamPanelState,
+  id: SessionId,
+): SessionId | undefined {
+  const addressed = sessions.subagentAddress(id)?.parentSessionId
+  if (addressed !== undefined) return addressed
+  for (const [parentId, snapshot] of Object.entries(list.projectionsBySession)) {
+    const entries = snapshot.values.subagentCatalog
+    if (entries?.some(entry => entry.id === id)) return parentId as SessionId
+  }
+  const summary = list.byId[id]
+  if (summary?.origin === 'subagent' && summary.parentId !== undefined) return summary.parentId
+  const cached = held.members.find(member => member.memberId === id)
+  return cached?.parentId as SessionId | undefined
+}
+
+/** Walk upward from `sessionId` to its subagent tree root, guarding against cycles. */
+function findTreeRoot(
+  sessions: ISessions,
+  list: SessionListState,
+  held: TeamPanelState,
+  sessionId: SessionId,
+): SessionId {
+  let cursor = sessionId
+  const visited = new Set<SessionId>([cursor])
+  while (true) {
+    const parent = findDirectParent(sessions, list, held, cursor)
+    if (parent === undefined || visited.has(parent)) return cursor
+    visited.add(parent)
+    cursor = parent
   }
 }
 
-/** Whether the state on screen names a team worth a tab of its own. */
+/** Local name of one catalog entry. */
+function catalogLocalName(entry: SubagentCatalogEntry): string {
+  return entry.mode === 'continuable' || entry.mode === 'external'
+    ? entry.name ?? entry.id
+    : entry.id
+}
+
+/** Elapsed active time from a child's `subagentTiming` projection. */
+function timingDurationMs(timing: SubagentTimingProjection | undefined): number | undefined {
+  if (timing === undefined) return undefined
+  if (timing.active === undefined) return timing.settledMs
+  return timing.settledMs + Math.max(0, timing.active.through - timing.active.since)
+}
+
+/** Collect every reachable descendant in pre-order from `rootId`. */
+function collectTree(
+  list: SessionListState,
+  rootId: SessionId,
+  onNeedRefresh: (id: SessionId) => void,
+): readonly TeamMemberView[] {
+  const members: TeamMemberView[] = []
+  const visited = new Set<SessionId>([rootId])
+  const visit = (parentId: SessionId, prefix: string, depth: number): void => {
+    const entries = readProjection(list, parentId, 'subagentCatalog') as readonly SubagentCatalogEntry[] | undefined
+    if (entries === undefined) {
+      onNeedRefresh(parentId)
+      return
+    }
+    for (const entry of entries) {
+      if (visited.has(entry.id)) continue
+      visited.add(entry.id)
+      const localName = catalogLocalName(entry)
+      const fullPath = prefix === '' ? localName : `${prefix}/${localName}`
+      const timing = readProjection(list, entry.id, 'subagentTiming') as SubagentTimingProjection | undefined
+      const completed = entry.mode !== 'external' && timing?.lastTurnCompleted === true
+      const durationMs = timingDurationMs(timing)
+      members.push({
+        memberId: entry.id,
+        name: localName,
+        fullPath,
+        ...(entry.label === undefined ? {} : { label: entry.label }),
+        parentId,
+        depth,
+        mode: entry.mode,
+        createdAt: entry.createdAt,
+        ...(completed ? { completed: true } : {}),
+        ...(durationMs === undefined ? {} : { durationMs }),
+      })
+      if (entry.mode !== 'external') {
+        const summary = list.byId[entry.id]
+        const snapshot = list.projectionsBySession[entry.id]
+        if (summary?.formatStatus !== 'migration-required'
+          && snapshot?.state !== 'migration-required'
+          && snapshot?.state !== 'error') {
+          if (snapshot === undefined || snapshot.state === 'idle') onNeedRefresh(entry.id)
+          visit(entry.id, fullPath, depth + 1)
+        }
+      }
+    }
+  }
+  visit(rootId, '', 1)
+  return members
+}
+
+/** Whether the current tree warrants the voxel world tab and header presence. */
 function present(state: TeamPanelState): boolean {
-  return state.leaderId !== undefined && state.members.length > 0
+  return state.leaderId !== undefined
+    && (state.teamEnabled || state.members.length > 0 || state.tasks.length > 0)
+}
+
+/** Shallow structural equality so idle list ticks never trigger world re-renders. */
+function sameMembers(left: readonly TeamMemberView[], right: readonly TeamMemberView[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!
+    const b = right[i]!
+    if (a.memberId !== b.memberId || a.name !== b.name || a.fullPath !== b.fullPath
+      || a.label !== b.label || a.parentId !== b.parentId || a.depth !== b.depth
+      || a.mode !== b.mode || a.completed !== b.completed || a.durationMs !== b.durationMs) return false
+  }
+  return true
+}
+
+function sameTasks(left: readonly TeamTaskView[], right: readonly TeamTaskView[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!
+    const b = right[i]!
+    if (a.id !== b.id || a.revision !== b.revision || a.status !== b.status
+      || a.ownerId !== b.ownerId || a.ownerName !== b.ownerName || a.ready !== b.ready
+      || a.subject !== b.subject || a.writeScopeWarnings.length !== b.writeScopeWarnings.length) return false
+  }
+  return true
+}
+
+function sameMessages(left: readonly TeamMessageView[], right: readonly TeamMessageView[]): boolean {
+  if (left === right) return true
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!
+    const b = right[i]!
+    if (a.messageId !== b.messageId || a.time !== b.time || a.kind !== b.kind
+      || a.from !== b.from || a.to !== b.to || a.text !== b.text) return false
+  }
+  return true
 }
 
 /**
- * Register the locale dictionary and the view tab, and keep the stage store
- * pointed at the right session.
+ * Register the locale dictionary, voxel world view tab, live presence utility,
+ * and composer takeover seat over native dsh 0.2.2 projections.
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-team: dictionaries')
   const t = ctx.locale.bind(NS)
 
-  // The host `dsh-session` merge types ctx.sessions as the SessionStore; the
-  // browser service is the client ISessions face (same value, other shape).
   const sessions = ctx.sessions as unknown as ISessions
   const store = createSnapshotStore<TeamPanelState>(EMPTY)
 
@@ -79,54 +222,82 @@ export function apply(ctx: ClientContext): void {
   let active = true
   const requested = new Set<SessionId>()
 
-  // Projection snapshots survive released conversation bindings in dsh 0.1.7.
-  // Reading them keeps the leader live without retaining its history or Agent scope.
-  const readTeam = (id: SessionId): TeamView | undefined => {
-    const list = sessions.list.getSnapshot()
-    const snapshot = list.projectionsBySession[id]
-    return (snapshot ? snapshot.values.team : list.byId[id]?.projectionValues?.team) as TeamView | undefined
-  }
-  const requestTeam = (id: SessionId): void => {
-    if (readTeam(id) !== undefined || requested.has(id)) return
+  const requestProjections = (id: SessionId): void => {
+    if (requested.has(id)) return
+    const snapshot = sessions.list.getSnapshot().projectionsBySession[id]
+    if (snapshot?.state === 'ready' || snapshot?.state === 'loading' || snapshot?.state === 'migration-required') return
     requested.add(id)
     void sessions.refreshProjections(id).then(() => { if (active) follow() }, () => {})
   }
+
   const follow = (): void => {
     const list = sessions.list.getSnapshot()
-    // During a navigation the new reference is acquired before the old one is
-    // released. Keep the previous main view until its ownership ends.
     const current = followed !== undefined && (list.byId[followed]?.retainedBy.mainView ?? 0) > 0
       ? followed
       : Object.values(list.byId).find(row => (row.retainedBy.mainView ?? 0) > 0)?.id
     if (followed !== current) requested.clear()
     followed = current
-    if (current === undefined) { store.set(EMPTY); return }
-    const team = readTeam(current)
-    if (team !== undefined && team.members.length > 0) {
-      const previous = store.getSnapshot()
-      if (previous.currentId !== current || previous.leaderId !== current || previous.members !== team.members
-        || previous.tasks !== team.tasks || previous.messages !== team.messages || previous.board !== team.board || previous.boardAt !== team.boardAt) {
-        store.set(panelState(current, current, team))
-      }
+    if (current === undefined) {
+      if (store.getSnapshot() !== EMPTY) store.set(EMPTY)
       return
     }
     const held = store.getSnapshot()
-    const leaderId = (held.members.some(member => member.memberId === current) ? held.leaderId : undefined) as SessionId | undefined
-      ?? sessions.subagentAddress(current)?.parentSessionId ?? list.byId[current]?.parentId
-    const leader = leaderId === undefined ? undefined : readTeam(leaderId)
-    if (leaderId !== undefined && leader?.members.some(member => member.memberId === current)) {
-      if (held.currentId !== current || held.leaderId !== leaderId || held.members !== leader.members
-        || held.tasks !== leader.tasks || held.messages !== leader.messages || held.board !== leader.board || held.boardAt !== leader.boardAt) {
-        store.set(panelState(leaderId, current, leader))
-      }
-    } else if (leaderId !== undefined && leader === undefined && held.leaderId === leaderId
-      && list.projectionsBySession[leaderId]?.state !== 'ready') {
+    const rootId = findTreeRoot(sessions, list, held, current)
+    requestProjections(rootId)
+    if (current !== rootId) requestProjections(current)
+
+    const rootSnapshot = list.projectionsBySession[rootId]
+    const agentTeam = readProjection(list, rootId, 'agentTeam') as TeamProjection | undefined
+    const activity = readProjection(list, rootId, 'teamActivity') as TeamActivityView | undefined
+    const members = collectTree(list, rootId, requestProjections)
+    const tasks: readonly TeamTaskView[] = (agentTeam?.tasks ?? [])
+      .filter((task): task is typeof task & { status: TeamTaskView['status'] } => task.status !== 'deleted')
+      .map(task => ({
+        id: task.id,
+        revision: task.revision,
+        subject: task.subject,
+        description: task.description,
+        status: task.status,
+        ...(task.ownerId === undefined ? {} : { ownerId: task.ownerId }),
+        ...(task.ownerName === undefined ? {} : { ownerName: task.ownerName }),
+        blockedBy: task.blockedBy,
+        writeScopes: task.writeScopes,
+        ready: task.ready,
+        writeScopeWarnings: task.writeScopeWarnings,
+      }))
+    const messages = activity?.messages ?? []
+    const teamEnabled = agentTeam?.enabled === true
+    const teamFailure = agentTeam?.failure
+
+    // While the root's projections are still loading after navigating into a
+    // descendant, retain the previous roster so the tab doesn't flicker away.
+    if (rootId === held.leaderId && rootSnapshot?.state !== 'ready'
+      && !teamEnabled && members.length === 0 && tasks.length === 0 && present(held)) {
       if (held.currentId !== current) store.set({ ...held, currentId: current })
-    } else {
-      store.set(EMPTY)
+      return
     }
-    requestTeam(current)
-    if (leaderId !== undefined) requestTeam(leaderId)
+
+    const next: TeamPanelState = {
+      leaderId: rootId,
+      currentId: current,
+      teamEnabled,
+      members,
+      tasks,
+      messages,
+      ...(teamFailure === undefined ? {} : { teamFailure }),
+    }
+    if (!present(next)) {
+      if (held !== EMPTY) store.set(EMPTY)
+      return
+    }
+    if (held.leaderId === next.leaderId
+      && held.currentId === next.currentId
+      && held.teamEnabled === next.teamEnabled
+      && held.teamFailure === next.teamFailure
+      && sameMembers(held.members, next.members)
+      && sameTasks(held.tasks, next.tasks)
+      && sameMessages(held.messages, next.messages)) return
+    store.set(next)
   }
 
   const disposeList = sessions.list.subscribe(follow)
@@ -138,21 +309,19 @@ export function apply(ctx: ClientContext): void {
     store.set(EMPTY)
   }, 'dsh-team: session follower')
 
-  /** Navigate through the UI owner; it handles reference lifetime and failures. */
+  /** Navigate to a local subagent using its exact direct-parent address. */
   const openMember = (leaderId: string, memberId: string): void => {
+    const member = store.getSnapshot().members.find(row => row.memberId === memberId)
+    if (member?.mode === 'external') return
+    const parentSessionId = (member?.parentId ?? leaderId) as SessionId
+    const mode = member?.mode === 'one-shot' ? 'one-shot' : member?.mode === 'unknown' ? 'unknown' : 'continuable'
     const address: SubagentAddress = sessions.subagentAddress(memberId as SessionId)
-      ?? { parentSessionId: leaderId as SessionId, childSessionId: memberId as SessionId, mode: 'continuable' }
+      ?? { parentSessionId, childSessionId: memberId as SessionId, mode }
     ctx.uiWorkspace.openSession(address)
   }
 
-  /**
-   * How many stages are on screen. A view tab renders once, but the seat is
-   * keyed on the count: a re-mount that overlaps its own teardown must not
-   * hand the composer back under a live world.
-   */
   const worlds = createSnapshotStore<number>(0)
 
-  /** Take the composer seat for one mounted stage; the disposer gives it back. */
   const holdComposer = (): (() => void) => {
     worlds.set(worlds.getSnapshot() + 1)
     let held = true
@@ -169,13 +338,6 @@ export function apply(ctx: ClientContext): void {
     openLeader: (leaderId: string) => { ctx.uiWorkspace.openSession(leaderId as SessionId) },
     holdComposer,
   })
-
-  ctx.slots.inject('tool.call.toolview', () => TEAM_TOOLS.map(tool => ctx.slots.register({
-    name: 'tool.call.toolview',
-    key: tool,
-    locale: NS,
-    inject: injectFace,
-  }, TeamToolCard)))
 
   ctx.slots.inject('conversation.session.header.utilities', () => {
     let disposePresence: (() => void) | null = null
@@ -201,12 +363,6 @@ export function apply(ctx: ClientContext): void {
     }
   })
 
-  /**
-   * The composer chain entry that empties the composer seat while a world is on
-   * screen. Registering and withdrawing it is what re-runs the election — the
-   * selector itself cannot see the active view — so the seat follows the tab
-   * without the stage ever touching a node it does not own.
-   */
   ctx.slots.inject('conversation.composer', () => {
     let disposeSeat: (() => void) | null = null
     const sync = (): void => {
@@ -232,12 +388,6 @@ export function apply(ctx: ClientContext): void {
     }
   })
 
-  /**
-   * The tab follows the team, not the plugin: it is registered while a team is
-   * on screen and withdrawn when the team ends, so the view ring shows an
-   * agent-team tab exactly in the sessions that have one. An unknown active
-   * view id falls back to chat, so withdrawing the tab under the reader is safe.
-   */
   ctx.slots.inject('conversation.view', () => {
     let disposeTab: (() => void) | null = null
     const sync = (): void => {

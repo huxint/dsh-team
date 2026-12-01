@@ -1,58 +1,41 @@
 /**
- * The durable team fold: one leader session's log to {@link TeamView}.
- *
- * The team invents no session event type. rc.6's `Session.append` cannot mark
- * an event `ignorable`, so an out-of-repo event type would be required-on-read
- * and a log written with this plugin would refuse to load once the plugin is
- * gone. Every durable fact therefore rides vocabulary the harness already
- * knows: the `meta` (presentationMeta) of this plugin's own `tool/result`
- * events, the structured facts carried in nested `tool/ptc-dispatch` content,
- * and the `user/message` deliveries whose source is `team-message`. All are
- * plain JSON on a durable boundary, so this module validates them instead of
- * trusting them.
+ * Durable read-only activity fold over native DeepSeek Harness 0.2.2 session
+ * events. Extracts inter-agent traffic (`send_message`, `subagent`,
+ * `subagent_fork`, `agent-message`, `subagent-settled`, and historical
+ * `team-message`) without inventing any session event type or duplicating any
+ * built-in tool.
  *
  * @module dsh-team/fold
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-tools'
 import {
-  EMPTY_TEAM_VIEW,
-  type TeamBoardEntryView, type TeamMemberView, type TeamMessageView, type TeamRelation,
-  type TeamTaskStatus, type TeamTaskView, type TeamView,
+  EMPTY_TEAM_ACTIVITY,
+  type TeamActivityView,
+  type TeamMessageKind,
+  type TeamMessageView,
 } from './contract.ts'
-import { readDispatchFact } from './fold-dispatch.ts'
 
-/** Identity and relation facts one settled team tool publishes about a member. */
-export interface TeamMemberFact {
-  readonly memberId: string
-  readonly name: string
-  readonly role?: string
-  readonly relation: TeamRelation
-  readonly model?: string
-  readonly effort?: string
+/** In-flight outbound tool call waiting for its matching `tool/result`. */
+export interface PendingActivityCall {
+  readonly kind: 'message' | 'delegated'
+  readonly to: string
+  readonly text: string
 }
 
-/**
- * One settled team-tool result, projected through `presentationMeta`. Every
- * arm carries the WHOLE post-change entity, never a delta, so the fold's
- * transition stays trivial and each logged row is self-describing.
- */
-export type TeamFact =
-  | { readonly team: 'member-added'; readonly member: TeamMemberFact }
-  | { readonly team: 'member-updated'; readonly member: TeamMemberFact }
-  | { readonly team: 'member-removed'; readonly memberId: string }
-  | { readonly team: 'ended' }
-  | {
-    readonly team: 'message'
-    readonly messageId: string
-    readonly to: string
-    readonly text: string
-    /** Depth of the delivery in its conversation chain. */
-    readonly hop?: number
-  }
-  | { readonly team: 'task'; readonly task: TeamTaskView }
-  | { readonly team: 'board'; readonly entries: readonly TeamBoardEntryView[]; readonly at: number }
+/** Checkpoint-safe fold state for the `teamActivity` projection unit. */
+export interface TeamActivityState {
+  /** Fork-inherited prefix length excluded from this session's own activity. */
+  readonly inheritedEventCount: number
+  /** Bounded chronological feed of inter-agent activity. */
+  readonly messages: readonly TeamMessageView[]
+  /** Unsettled outbound calls awaiting `tool/result`; never pushed to clients. */
+  readonly pending: Readonly<Record<string, PendingActivityCall>>
+}
+
+const MAX_PENDING_CALLS = 64
+const AGENT_MESSAGE_PREFIX = /^Agent\s+.+?\s+sent a message:\s*$/u
+const STARTED_SUBAGENT_PATTERN = /^started (?:background subagent job|subagent) (\S+)$/u
 
 type JsonRecord = Record<string, unknown>
 
@@ -63,319 +46,265 @@ function asRecord(value: unknown): JsonRecord | undefined {
 }
 
 function asText(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
 
-function asCount(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
-}
-
-function asRelation(value: unknown): TeamRelation | undefined {
-  return value === 'managed' || value === 'peer' ? value : undefined
-}
-
-function asStatus(value: unknown): TeamTaskStatus | undefined {
-  return value === 'pending' || value === 'active' || value === 'done' ? value : undefined
-}
-
-/** Narrow one logged member fact, or reject it whole. */
-function readMember(value: unknown): TeamMemberFact | undefined {
-  const record = asRecord(value)
-  if (record === undefined) return undefined
-  const memberId = asText(record['memberId'])
-  const name = asText(record['name'])
-  const relation = asRelation(record['relation'])
-  if (memberId === undefined || name === undefined || relation === undefined) return undefined
-  const role = asText(record['role'])
-  const model = asText(record['model'])
-  const effort = asText(record['effort'])
-  return {
-    memberId,
-    name,
-    relation,
-    ...role !== undefined ? { role } : {},
-    ...model !== undefined ? { model } : {},
-    ...effort !== undefined ? { effort } : {},
-  }
-}
-
-/** Narrow one logged task fact, or reject it whole. */
-function readTask(value: unknown): TeamTaskView | undefined {
-  const record = asRecord(value)
-  if (record === undefined) return undefined
-  const taskId = asText(record['taskId'])
-  const title = asText(record['title'])
-  const status = asStatus(record['status'])
-  if (taskId === undefined || title === undefined || status === undefined) return undefined
-  const assigneeId = asText(record['assigneeId'])
-  const note = asText(record['note'])
-  return {
-    taskId,
-    title,
-    status,
-    ...assigneeId !== undefined ? { assigneeId } : {},
-    ...note !== undefined ? { note } : {},
-  }
-}
-
-/** Narrow one logged board entry, or reject it whole. */
-function readBoardEntry(value: unknown): TeamBoardEntryView | undefined {
-  const record = asRecord(value)
-  if (record === undefined) return undefined
-  const key = asText(record['key'])
-  const authorId = asText(record['authorId'])
-  const authorName = asText(record['authorName'])
-  const updatedAt = asCount(record['updatedAt'])
-  if (key === undefined || authorId === undefined || authorName === undefined || updatedAt === undefined) {
+function parseJsonObject(raw: unknown): JsonRecord | undefined {
+  if (typeof raw !== 'string') return asRecord(raw)
+  try {
+    return asRecord(JSON.parse(raw))
+  } catch {
     return undefined
   }
-  return { key, authorId, authorName, updatedAt, preview: asText(record['preview']) ?? '' }
 }
 
-/** Narrow one logged team fact off a `tool/result` event's `meta`. */
-export function readFact(meta: unknown): TeamFact | undefined {
+/** Extract readable text from a message or tool-result content array. */
+function extractText(content: unknown, skipAgentPrefix = false): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    const record = asRecord(block)
+    if (record?.['type'] !== 'text') continue
+    const raw = typeof record['text'] === 'string' ? record['text'] : ''
+    if (skipAgentPrefix && parts.length === 0 && AGENT_MESSAGE_PREFIX.test(raw)) continue
+    const trimmed = raw.trim()
+    if (trimmed.length > 0) parts.push(trimmed)
+  }
+  return parts.join('\n')
+}
+
+/** Resolve the actual subagent name reported by a settled delegation result. */
+function startedSubagentName(meta: unknown, content: unknown): string | undefined {
   const record = asRecord(meta)
-  if (record === undefined) return undefined
-  switch (record['team']) {
-    case 'member-added':
-    case 'member-updated': {
-      const member = readMember(record['member'])
-      return member === undefined
-        ? undefined
-        : { team: record['team'] === 'member-added' ? 'member-added' : 'member-updated', member }
-    }
-    case 'member-removed': {
-      const memberId = asText(record['memberId'])
-      return memberId === undefined ? undefined : { team: 'member-removed', memberId }
-    }
-    case 'ended':
-      return { team: 'ended' }
-    case 'message': {
-      const messageId = asText(record['messageId'])
-      const to = asText(record['to'])
-      if (messageId === undefined || to === undefined) return undefined
-      const hop = asCount(record['hop'])
-      return {
-        team: 'message',
-        messageId,
-        to,
-        text: asText(record['text']) ?? '',
-        ...hop !== undefined ? { hop } : {},
-      }
-    }
-    case 'task': {
-      const task = readTask(record['task'])
-      return task === undefined ? undefined : { team: 'task', task }
-    }
-    case 'board': {
-      const rows = record['entries']
-      const at = asCount(record['at'])
-      if (!Array.isArray(rows) || at === undefined) return undefined
-      const entries = rows.map(readBoardEntry).filter((entry): entry is TeamBoardEntryView => entry !== undefined)
-      return { team: 'board', entries, at }
-    }
-    default:
-      // Merge-extensible by construction: a fact written by a newer team
-      // plugin folds to nothing rather than corrupting this view.
-      return undefined
-  }
+  const fromMeta = asText(record?.['name'])
+  if (fromMeta !== undefined) return fromMeta
+  const text = extractText(content)
+  const match = STARTED_SUBAGENT_PATTERN.exec(text)
+  return match?.[1]
 }
 
-/** The delivery facts the fold reads off one inbound message source. */
-interface IncomingMessage {
-  readonly senderSessionId: string
-  readonly senderName?: string
-  readonly kind: 'message' | 'report' | 'settled'
-  /** Chain depth, on this plugin's own deliveries only. */
-  readonly hop?: number
-}
-
-/**
- * Narrow one delivered message's source into a mailbox row, or reject it.
- *
- * Team deliveries use `team-message`; current continuation messages use
- * `agent-message`; historical report and settlement sources remain readable so
- * existing leader logs keep their mailbox rows. The latter sources can also
- * come from ordinary subagents, so the caller keeps only roster members.
- */
-function readIncoming(source: unknown): IncomingMessage | undefined {
-  const record = asRecord(source)
-  if (record === undefined) return undefined
-  const kind = record['kind']
-  if (kind !== 'team-message' && kind !== 'agent-message' && kind !== 'subagent-report' && kind !== 'subagent-settled') return undefined
-  const senderSessionId = asText(record['senderSessionId'])
-  if (senderSessionId === undefined) return undefined
-  const senderName = asText(record['senderName'])
-  const hop = asCount(record['hop'])
-  return {
-    senderSessionId,
-    ...senderName !== undefined ? { senderName } : {},
-    ...hop !== undefined ? { hop } : {},
-    kind: kind === 'team-message' || kind === 'agent-message' ? 'message' : kind === 'subagent-report' ? 'report' : 'settled',
-  }
-}
-
-/** Append one row to the bounded feed. */
-function appended(
+function appendMessage(
   messages: readonly TeamMessageView[],
   row: TeamMessageView,
   bound: number,
-): TeamMessageView[] {
+): readonly TeamMessageView[] {
   const next = [...messages, row]
   return next.length > bound ? next.slice(next.length - bound) : next
 }
 
-/** Replace one member in place, or append it when the id is new. */
-function upsertMember(
-  members: readonly TeamMemberView[],
-  member: TeamMemberView,
-): TeamMemberView[] {
-  const index = members.findIndex(candidate => candidate.memberId === member.memberId)
-  if (index < 0) return [...members, member]
-  const next = [...members]
-  next[index] = member
+function withPending(
+  pending: Readonly<Record<string, PendingActivityCall>>,
+  callId: string,
+  entry: PendingActivityCall,
+): Readonly<Record<string, PendingActivityCall>> {
+  const keys = Object.keys(pending)
+  const next: Record<string, PendingActivityCall> = {}
+  const start = keys.length >= MAX_PENDING_CALLS ? keys.length - MAX_PENDING_CALLS + 1 : 0
+  for (let index = start; index < keys.length; index += 1) {
+    const key = keys[index]!
+    next[key] = pending[key]!
+  }
+  next[callId] = entry
   return next
 }
 
-/** Replace one task in place, or append it when the id is new. */
-function upsertTask(tasks: readonly TeamTaskView[], task: TeamTaskView): TeamTaskView[] {
-  const index = tasks.findIndex(candidate => candidate.taskId === task.taskId)
-  if (index < 0) return [...tasks, task]
-  const next = [...tasks]
-  next[index] = task
+function withoutPending(
+  pending: Readonly<Record<string, PendingActivityCall>>,
+  callId: string,
+): Readonly<Record<string, PendingActivityCall>> {
+  if (!(callId in pending)) return pending
+  const next: Record<string, PendingActivityCall> = {}
+  for (const [key, value] of Object.entries(pending)) {
+    if (key !== callId) next[key] = value
+  }
   return next
 }
 
-/** Apply one settled team fact to the view. */
-function applyFact(view: TeamView, fact: TeamFact, time: number, bound: number): TeamView {
-  switch (fact.team) {
-    case 'member-added':
-      // A settled spawn (re)starts the team: an earlier whole-team end no
-      // longer applies to the members that follow it.
-      return {
-        ...view,
-        active: true,
-        members: upsertMember(view.members, { ...fact.member, joinedAt: time }),
-      }
-    case 'member-updated': {
-      const previous = view.members.find(candidate => candidate.memberId === fact.member.memberId)
-      if (previous === undefined) return view
-      return {
-        ...view,
-        members: upsertMember(view.members, { ...fact.member, joinedAt: previous.joinedAt }),
-      }
-    }
-    case 'member-removed':
-      return {
-        ...view,
-        members: view.members.filter(candidate => candidate.memberId !== fact.memberId),
-      }
-    case 'ended':
-      return { active: false, members: [], tasks: [], messages: view.messages, board: [] }
-    case 'message':
-      return {
-        ...view,
-        messages: appended(view.messages, {
-          messageId: fact.messageId,
-          to: fact.to,
-          kind: 'message',
-          text: fact.text,
-          time,
-          ...fact.hop !== undefined ? { hop: fact.hop } : {},
-        }, bound),
-      }
-    case 'task':
-      return { ...view, tasks: upsertTask(view.tasks, fact.task) }
-    case 'board':
-      // The WHOLE shared area, as of the read or write that published it: the
-      // durable workspace lives outside every session log, so the fold records
-      // a snapshot rather than pretending to track it.
-      return { ...view, board: fact.entries, boardAt: fact.at }
+/** Build a PendingActivityCall from a native `send_message`, `subagent`, or `subagent_fork` invocation. */
+function readOutboundCall(name: unknown, rawArgs: unknown): PendingActivityCall | undefined {
+  if (name === 'send_message') {
+    const args = parseJsonObject(rawArgs)
+    if (args === undefined) return undefined
+    const to = asText(args['agent']) ?? asText(args['agent_id'])
+    const text = asText(args['message'])
+    if (to === undefined || text === undefined) return undefined
+    return { kind: 'message', to, text }
   }
+  if (name === 'subagent' || name === 'subagent_fork') {
+    const args = parseJsonObject(rawArgs)
+    if (args === undefined) return undefined
+    const to = asText(args['name']) ?? ''
+    const text = asText(args['description']) ?? asText(args['prompt'])
+    if (text === undefined) return undefined
+    return { kind: 'delegated', to, text }
+  }
+  return undefined
 }
 
-/**
- * Apply one inbound delivery to the view, keeping only senders the roster
- * knows: a plain subagent's report is not team traffic.
- */
-function applyIncoming(
-  view: TeamView,
-  incoming: IncomingMessage,
-  messageId: string,
-  text: string,
-  time: number,
-  bound: number,
-): TeamView {
-  if (!view.members.some(member => member.memberId === incoming.senderSessionId)) return view
-  return {
-    ...view,
-    messages: appended(view.messages, {
-      messageId,
-      from: incoming.senderSessionId,
-      kind: incoming.kind,
-      text,
-      time,
-      ...incoming.hop !== undefined ? { hop: incoming.hop } : {},
-    }, bound),
-  }
-}
-
-/** One-line account carried by a `notice`-form source, when it has one. */
-function noticeText(source: unknown): string | undefined {
+/** Parse one inbound `user/message` source emitted by native subagent orchestration. */
+function readInboundSource(source: unknown): {
+  readonly from: string
+  readonly kind: TeamMessageKind
+  readonly summary?: string
+} | undefined {
   const record = asRecord(source)
-  return record === undefined ? undefined : asText(record['summary'])
+  if (record === undefined) return undefined
+  const kind = record['kind']
+  if (kind === 'agent-message') {
+    const from = asText(record['senderSessionId'])
+    return from === undefined ? undefined : { from, kind: 'message' }
+  }
+  if (kind === 'subagent-settled') {
+    const from = asText(record['senderSessionId'])
+    if (from === undefined) return undefined
+    const summary = asText(record['summary'])
+    return { from, kind: 'settled', ...(summary === undefined ? {} : { summary }) }
+  }
+  if (kind === 'team-message') {
+    const from = asText(record['senderId']) ?? asText(record['senderSessionId'])
+    return from === undefined ? undefined : { from, kind: 'message' }
+  }
+  return undefined
 }
 
-/** First readable text block of a logged message's content. */
-function textOf(content: unknown): string {
-  if (!Array.isArray(content)) return ''
-  for (const block of content) {
-    const record = asRecord(block)
-    if (record?.['type'] === 'text') return asText(record['text']) ?? ''
+/** Construct the initial empty fold state for one session. */
+export function emptyTeamActivityState(inheritedEventCount = 0): TeamActivityState {
+  return {
+    inheritedEventCount,
+    messages: EMPTY_TEAM_ACTIVITY.messages,
+    pending: {},
   }
-  return ''
 }
 
 /**
- * Fold one committed event into the team view.
- *
- * Returns the SAME reference for every event this unit does not own — the
- * projection registry treats reference equality as "no downstream work".
- * @param view - the state covering all prior events.
- * @param event - the next committed session event.
- * @param bound - mailbox feed length ceiling.
- * @returns the next view, or `view` itself when nothing changed.
+ * Fold one committed session event into {@link TeamActivityState}.
+ * Returns the exact input reference when the event does not affect team activity.
+ * @param state - state covering all prior events.
+ * @param event - next committed session event.
+ * @param bound - mailbox feed ceiling.
+ * @returns updated state, or `state` unchanged.
  */
-export function applyTeamEvent(view: TeamView, event: SessionEvent, bound: number): TeamView {
-  if (event.type === 'tool/result') {
-    if (event.data.error !== undefined) return view
-    const fact = readFact(event.data.meta)
-    return fact === undefined ? view : applyFact(view, fact, event.time, bound)
-  }
+export function applyTeamActivityEvent(
+  state: TeamActivityState,
+  event: SessionEvent,
+  bound: number,
+): TeamActivityState {
+  if (event.seq < state.inheritedEventCount) return state
+
   if (event.type === 'user/message') {
-    const incoming = readIncoming(event.data.source)
-    if (incoming === undefined) return view
-    const text = incoming.kind === 'settled'
-      ? noticeText(event.data.source) ?? textOf(event.data.content)
-      : textOf(event.data.content)
-    return applyIncoming(view, incoming, event.data.id, text, event.time, bound)
+    const inbound = readInboundSource(event.data.source)
+    if (inbound === undefined) return state
+    const text = inbound.kind === 'settled'
+      ? inbound.summary ?? extractText(event.data.content)
+      : extractText(event.data.content, true)
+    if (text.length === 0) return state
+    return {
+      ...state,
+      messages: appendMessage(state.messages, {
+        messageId: event.data.id,
+        from: inbound.from,
+        kind: inbound.kind,
+        text,
+        time: event.time,
+      }, bound),
+    }
   }
-  if (event.type === 'tool/ptc-dispatch') {
-    const fact = readFact(readDispatchFact(view, event.data, event.time))
-    return fact === undefined ? view : applyFact(view, fact, event.time, bound)
+
+  if (event.type === 'tool/call') {
+    const outbound = readOutboundCall(event.data.name, event.data.arguments)
+    if (outbound === undefined) return state
+    return {
+      ...state,
+      pending: withPending(state.pending, event.data.callId, outbound),
+    }
+  }
+
+  if (event.type === 'tool/result') {
+    const blocks = Array.isArray(event.data.message?.content) ? event.data.message.content : []
+    const toolResult = blocks.find(block => asRecord(block)?.['type'] === 'tool_result') as JsonRecord | undefined
+    const callId = asText(toolResult?.['callId'])
+    if (callId === undefined) return state
+    const pending = state.pending[callId]
+    if (pending === undefined) return state
+    const nextPending = withoutPending(state.pending, callId)
+    if (event.data.error !== undefined || toolResult?.['isError'] === true) {
+      return { ...state, pending: nextPending }
+    }
+    const to = pending.kind === 'delegated'
+      ? startedSubagentName(event.data.meta, toolResult?.['content']) ?? pending.to
+      : pending.to
+    if (to.length === 0) return { ...state, pending: nextPending }
+    return {
+      ...state,
+      pending: nextPending,
+      messages: appendMessage(state.messages, {
+        messageId: callId,
+        to,
+        kind: pending.kind,
+        text: pending.text,
+        time: event.time,
+      }, bound),
+    }
+  }
+
+  const rawEvent = event as { readonly type: string; readonly time: number; readonly data?: unknown }
+  if (rawEvent.type === 'tool/ptc-dispatch') {
+    const data = asRecord(rawEvent.data)
+    if (data === undefined || data['isError'] !== false) return state
+    const outbound = readOutboundCall(data['name'], data['arguments'])
+    if (outbound === undefined) return state
+    const messageId = asText(data['subCallId'])
+    if (messageId === undefined) return state
+    const to = outbound.kind === 'delegated'
+      ? startedSubagentName(undefined, data['content']) ?? outbound.to
+      : outbound.to
+    if (to.length === 0) return state
+    return {
+      ...state,
+      messages: appendMessage(state.messages, {
+        messageId,
+        to,
+        kind: outbound.kind,
+        text: outbound.text,
+        time: rawEvent.time,
+      }, bound),
+    }
+  }
+
+  return state
+}
+
+const cachedViews = new WeakMap<readonly TeamMessageView[], TeamActivityView>()
+
+/**
+ * Project host fold state into its client wire view, preserving reference
+ * equality across internal `pending` transitions.
+ * @param state - current host fold state.
+ * @returns client-visible activity view.
+ */
+export function teamActivityView(state: TeamActivityState): TeamActivityView {
+  if (state.messages.length === 0) return EMPTY_TEAM_ACTIVITY
+  let view = cachedViews.get(state.messages)
+  if (view === undefined) {
+    view = { messages: state.messages }
+    cachedViews.set(state.messages, view)
   }
   return view
 }
 
 /**
- * Fold a whole log — the cold path used by tests and by a service reading a
- * session the projection registry has not driven.
- * @param events - the session's events, in seq order.
- * @param bound - mailbox feed length ceiling.
- * @returns the folded view.
+ * Fold an entire session log into its client-visible {@link TeamActivityView}.
+ * @param events - session events in sequence order.
+ * @param bound - mailbox feed ceiling.
+ * @param inheritedEventCount - fork-inherited prefix length to skip.
+ * @returns folded activity view.
  */
-export function foldTeam(events: readonly SessionEvent[], bound: number): TeamView {
-  let view = EMPTY_TEAM_VIEW
-  for (const event of events) view = applyTeamEvent(view, event, bound)
-  return view
+export function foldTeamActivity(
+  events: readonly SessionEvent[],
+  bound: number,
+  inheritedEventCount = 0,
+): TeamActivityView {
+  let state = emptyTeamActivityState(inheritedEventCount)
+  for (const event of events) state = applyTeamActivityEvent(state, event, bound)
+  return teamActivityView(state)
 }

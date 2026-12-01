@@ -1,6 +1,7 @@
 import { Matrix4, Object3D, type Raycaster } from 'three'
 import { appearance } from './appearance.ts'
-import { stairHeight } from './layout.ts'
+import { stairHeight } from './blueprint.ts'
+import { createVoxelMaterial, PALETTE } from './palette.ts'
 import type { Resident } from './simulation.ts'
 import { MovingVoxels } from './voxels.ts'
 
@@ -9,25 +10,33 @@ const bone = new Object3D()
 const joint = new Matrix4()
 
 export class Characters {
-  readonly voxels = new MovingVoxels(65 * 64, 'residents')
+  readonly voxels = new MovingVoxels(65 * 68, 'residents', createVoxelMaterial())
   private readonly ranges: { id: string; start: number; end: number }[] = []
 
-  draw(residents: ReadonlyMap<string, Resident>, time: number, selected: string | undefined, focus: string | undefined, floor: 'all' | 'ground' | 'terrace'): void {
+  draw(
+    residents: ReadonlyMap<string, Resident>,
+    time: number,
+    selected: string | undefined,
+    focus: string | undefined,
+    floor: 'all' | 'ground' | 'terrace',
+  ): void {
     const v = this.voxels
     v.begin()
     this.ranges.length = 0
     for (const actor of residents.values()) {
       if (floor === 'ground' && actor.position.y >= 2.9) continue
       const clothes = appearance(actor.member.seat)
+      const isLeader = actor.member.seat < 0 || actor.member.mode === 'leader'
       const swim = actor.motion === 'pool' || actor.motion === 'sea' || actor.motion === 'swim'
       const seated = actor.motion === 'work' || actor.motion === 'relax' || actor.motion === 'camp' || actor.motion === 'read'
       const run = actor.motion === 'run'
       const walking = actor.motion === 'walk' || actor.motion === 'stairs' || actor.motion === 'ladder'
-      const stride = (time * (run ? 13 : 7) + actor.phase)
+      const stride = time * (run ? 13 : 7) + actor.phase
       const gait = Math.sin(stride) * (run ? 0.85 : walking ? 0.5 : 0)
+      const breathe = time > 0 && !walking && !run && !swim ? Math.sin(time * 2.1 + actor.phase) * 0.012 : 0
       const hip = seated ? 0.59 : 0.46
-      const bodyY = seated ? 0.87 : 0.71
-      const headY = seated ? 1.27 : 1.11
+      const bodyY = (seated ? 0.87 : 0.71) + breathe
+      const headY = (seated ? 1.27 : 1.11) + breathe * 1.15
       root.position.set(actor.position.x, actor.position.y + (swim ? 0.12 : 0), actor.position.z)
       if (swim) {
         root.position.x -= Math.sin(actor.facing) * 0.5
@@ -56,6 +65,10 @@ export class Characters {
       if (!swim && clothes.hat) {
         v.box(parent, 0, headY + 0.295, 0, 0.43, 0.1, 0.39, clothes.trim)
         v.box(parent, 0, headY + 0.22, 0.1, 0.55, 0.065, 0.55, clothes.trim)
+        if (isLeader) {
+          // Crisp coastal-atelier ribbon band on the leader's hat
+          v.box(parent, 0, headY + 0.258, 0.01, 0.45, 0.042, 0.41, PALETTE.terracotta)
+        }
       }
       if (clothes.glasses || swim) {
         for (const side of [-1, 1]) {
@@ -65,8 +78,8 @@ export class Characters {
         v.box(parent, 0, headY + 0.015, 0.251, 0.06, 0.025, 0.026, '#35484b')
       }
       if (!swim) {
-        v.box(parent, 0, bodyY + 0.09, 0.138, 0.055, 0.25, 0.025, clothes.trim)
-        v.box(parent, 0.11, bodyY + 0.05, 0.144, 0.08, 0.07, 0.022, clothes.trim)
+        v.box(parent, 0, bodyY + 0.09, 0.138, 0.055, 0.25, 0.025, isLeader ? PALETTE.ochre : clothes.trim)
+        v.box(parent, 0.11, bodyY + 0.05, 0.144, 0.08, 0.07, 0.022, isLeader ? PALETTE.terracotta : clothes.trim)
         v.box(parent, 0, hip + 0.073, 0.147, 0.08, 0.055, 0.022, '#d4bd8e')
       }
       for (const side of [-1, 1]) {
@@ -104,13 +117,15 @@ export class Characters {
           v.box(parent, side * 0.103, ankleY - 0.035, footZ + 0.035, 0.175, 0.09, 0.24, '#f4ead6')
           v.box(parent, side * 0.103, ankleY - 0.075, footZ + 0.04, 0.18, 0.02, 0.245, '#acaf9f')
         }
-        const typing = actor.motion === 'work' && actor.member.running ? Math.sin(time * 10 + side) * 0.08 : 0
+        const typing = actor.motion === 'work' && actor.member.running ? Math.sin(time * 11 + side * 1.8) * 0.12 : 0
         const eating = actor.motion === 'snack' && side === 1
         const waving = actor.motion === 'talk' && side === -1
+        const pointingBoard = actor.motion === 'board' && side === 1
         const gardening = actor.motion === 'garden' && side === 1
         const dribbling = actor.motion === 'play' && side === 1
         const armAngle = swim ? -Math.PI / 2 + Math.sin(time * 4 + side * Math.PI / 2) * 1.2
           : eating ? -2.35 + Math.sin(time * 2.2) * 0.2
+          : pointingBoard ? -1.45 + Math.sin(time * 2.0 + actor.phase) * 0.14
           : gardening ? -1.05
           : dribbling ? -0.3 - Math.sin(time * 8.17 + actor.phase) * 0.5
           : actor.motion === 'read' ? -1.25
@@ -138,12 +153,12 @@ export class Characters {
         v.box(parent, 0, 0.932, 0.32, 0.37, 0.02, 0.23, '#f3e8c9', -0.45)
       }
       if (selected === actor.member.id || focus === actor.member.id) {
-        const y = actor.position.y + 0.025
-        const paint = selected === actor.member.id ? '#f4ca79' : '#bce5d5'
+        const y = actor.position.y + 0.03
+        const paint = selected === actor.member.id ? PALETTE.ochre : PALETTE.active
         for (const side of [-1, 1]) {
           for (const end of [-1, 1]) {
-            v.box(undefined, actor.position.x + side * 0.38, y, actor.position.z + end * 0.31, 0.06, 0.04, 0.2, paint)
-            v.box(undefined, actor.position.x + side * 0.31, y, actor.position.z + end * 0.38, 0.2, 0.04, 0.06, paint)
+            v.box(undefined, actor.position.x + side * 0.4, y, actor.position.z + end * 0.32, 0.06, 0.045, 0.22, paint)
+            v.box(undefined, actor.position.x + side * 0.32, y, actor.position.z + end * 0.4, 0.22, 0.045, 0.06, paint)
           }
         }
       }

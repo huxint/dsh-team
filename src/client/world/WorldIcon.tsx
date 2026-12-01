@@ -1,9 +1,42 @@
-export type WorldIconName = 'island' | 'sun' | 'moon' | 'pool' | 'sea' | 'run' | 'snack' | 'lookout' | 'relax' | 'work' | 'pause' | 'play' | 'resume' | 'garden' | 'camp' | 'read' | 'reset' | 'plus' | 'minus' | 'left' | 'right' | 'close' | 'expand' | 'map' | 'stairs' | 'elevator' | 'arrow' | 'layers' | 'ground' | 'terrace' | 'speed'
+export type WorldIconName =
+  | 'island'
+  | 'sun'
+  | 'moon'
+  | 'board'
+  | 'pool'
+  | 'sea'
+  | 'run'
+  | 'snack'
+  | 'lookout'
+  | 'relax'
+  | 'work'
+  | 'pause'
+  | 'play'
+  | 'resume'
+  | 'garden'
+  | 'camp'
+  | 'read'
+  | 'reset'
+  | 'plus'
+  | 'minus'
+  | 'left'
+  | 'right'
+  | 'close'
+  | 'expand'
+  | 'map'
+  | 'stairs'
+  | 'elevator'
+  | 'arrow'
+  | 'layers'
+  | 'ground'
+  | 'terrace'
+  | 'speed'
 
 const paths: Record<WorldIconName, string> = {
   island: 'm3 14 9-5 9 5-9 5-9-5Zm0 0v4l9 5 9-5v-4M12 9V2m-5 4 5-4 5 4M8 9l4-7 4 7',
   sun: 'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0Z',
   moon: 'M20 14A8 8 0 0 1 10 4 8.5 8.5 0 1 0 20 14Z',
+  board: 'M3 4h18v16H3V4Zm5 4v8m4-8v5m4-5v9',
   pool: 'M3 18q2-2 4 0t4 0 4 0 4 0 3 0M3 21q2-2 4 0t4 0 4 0 4 0 3 0M7 16V5a2 2 0 0 1 4 0m3 11V5a2 2 0 0 1 4 0M7 8h7m-7 4h7',
   sea: 'M2 10q3-3 6 0t6 0 6 0M2 15q3-3 6 0t6 0 6 0M2 20q3-3 6 0t6 0 6 0M15 4h4m-2-2v4',
   run: 'M16 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM4 11l5-3 5 2 4 3h3M10 9l-1 6 5 2-1 5M9 15l-3 5H2',

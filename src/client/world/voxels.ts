@@ -2,6 +2,7 @@ import {
   BoxGeometry, Color, DynamicDrawUsage, InstancedMesh, Matrix4, MeshLambertMaterial, Object3D,
   type ColorRepresentation, type Material,
 } from 'three'
+import { PALETTE, tint } from './palette.ts'
 
 export interface Block {
   x: number; y: number; z: number
@@ -24,8 +25,66 @@ function paint(value: ColorRepresentation): Color {
 export class Voxels {
   readonly blocks: Block[] = []
 
-  box(x: number, y: number, z: number, w: number, h: number, d: number, color: ColorRepresentation, rotation: { rx?: number; ry?: number; rz?: number } = {}): void {
+  box(
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number,
+    d: number,
+    color: ColorRepresentation,
+    rotation: { rx?: number; ry?: number; rz?: number } = {},
+  ): void {
     this.blocks.push({ x, y, z, w, h, d, color, ...rotation })
+  }
+
+  /** Places a box with deterministic subtle color jitter for handcrafted texture. */
+  tintedBox(
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+    h: number,
+    d: number,
+    hex: string,
+    seed: number,
+    spread = 0.04,
+    rotation: { rx?: number; ry?: number; rz?: number } = {},
+  ): void {
+    this.box(x, y, z, w, h, d, tint(hex, seed, spread), rotation)
+  }
+
+  /** Places a clean architectural railing along a horizontal span. */
+  railing(x1: number, z1: number, x2: number, z2: number, y: number, postColor: string = PALETTE.plaster, railColor: string = PALETTE.limestone): void {
+    const length = Math.hypot(x2 - x1, z2 - z1)
+    const count = Math.max(1, Math.ceil(length / 0.8))
+    for (let i = 0; i <= count; i += 1) {
+      this.box(x1 + (x2 - x1) * i / count, y + 0.48, z1 + (z2 - z1) * i / count, 0.065, 0.96, 0.065, postColor)
+    }
+    const alongX = Math.abs(x1 - x2) > Math.abs(z1 - z2)
+    for (const height of [0.46, 0.94]) {
+      this.box((x1 + x2) / 2, y + height, (z1 + z2) / 2, alongX ? length + 0.06 : 0.06, 0.065, alongX ? 0.06 : length + 0.06, railColor)
+    }
+  }
+
+  /** Places a terracotta pot with leafy foliage. */
+  planter(x: number, y: number, z: number, scale = 1): void {
+    this.box(x, y + 0.2 * scale, z, 0.54 * scale, 0.4 * scale, 0.54 * scale, PALETTE.terracotta)
+    this.box(x, y + 0.4 * scale, z, 0.64 * scale, 0.1 * scale, 0.64 * scale, PALETTE.blush)
+    this.box(x, y + 0.46 * scale, z, 0.46 * scale, 0.06 * scale, 0.46 * scale, PALETTE.soil)
+    for (let i = 0; i < 5; i += 1) {
+      const angle = i * Math.PI * 2 / 5
+      this.box(
+        x + Math.cos(angle) * 0.17 * scale,
+        y + 0.76 * scale,
+        z + Math.sin(angle) * 0.17 * scale,
+        0.17 * scale,
+        0.66 * scale,
+        0.2 * scale,
+        i % 2 ? PALETTE.leaf : PALETTE.leafBright,
+        { rz: Math.cos(angle) * 0.38, rx: Math.sin(angle) * 0.38 },
+      )
+    }
   }
 
   build(name: string, material: Material = new MeshLambertMaterial()): InstancedMesh {

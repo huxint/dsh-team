@@ -35,7 +35,7 @@ assert(['world', 'chat'].includes(values.view), 'view must be world or chat')
 assert(!values.benchmark || values.view === 'world', 'benchmark requires the world view')
 assert(['day', 'dusk', 'night'].includes(values.time), 'time must be day, dusk, or night')
 assert(values.time === 'day' || values.view === 'world', 'time requires the world view')
-assert(values.panel === undefined || ['feed', 'workspace', 'tasks'].includes(values.panel), 'unknown panel')
+assert(values.panel === undefined || ['feed', 'crew', 'tasks'].includes(values.panel), 'unknown panel')
 assert(Object.values(viewport).every(size => Number.isInteger(size) && size >= 240), 'viewport dimensions must be at least 240')
 
 const executablePath = [process.env.CHROME_PATH, '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/opt/google/chrome/chrome'].find(path => path && existsSync(path))
@@ -74,7 +74,7 @@ try {
   const url = `http://127.0.0.1:${server.address().port}/?theme=${values.theme}&locale=${values.locale}&view=${values.view}`
   await page.goto(url, { waitUntil: 'networkidle' })
   await page.evaluate(() => document.fonts.ready)
-  await page.waitForSelector(values.view === 'world' ? '[data-renderer="webgl"] [data-world-ready="true"]' : '[data-team-tool]')
+  await page.waitForSelector(values.view === 'world' ? '[data-renderer="webgl"] [data-world-ready="true"]' : '[data-team-presence]')
   const settle = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
   await settle()
   if (values.time !== 'day') {

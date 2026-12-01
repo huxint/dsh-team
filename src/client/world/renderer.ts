@@ -1,26 +1,22 @@
 import {
-  ACESFilmicToneMapping, BasicShadowMap, Color, DirectionalLight, Fog, HemisphereLight, Material, Mesh, MeshBasicMaterial, MeshLambertMaterial,
-  InstancedMesh, PCFSoftShadowMap, PlaneGeometry, PointLight, Raycaster, Scene, ShadowMaterial, SRGBColorSpace, Texture, Vector2, Vector3, WebGLRenderer,
-  type BufferGeometry, type Object3D,
+  ACESFilmicToneMapping, BasicShadowMap, Color, DirectionalLight, Fog, HemisphereLight, InstancedMesh, Material,
+  Mesh, MeshLambertMaterial, PCFSoftShadowMap, PlaneGeometry, PointLight, Raycaster, Scene, ShadowMaterial,
+  SRGBColorSpace, Texture, Vector2, Vector3, WebGLRenderer, type BufferGeometry, type Object3D,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
-import { Characters } from './characters.ts'
+import type { TeamTaskView } from '../../contract.ts'
+import { lighthouseAnchor, type Position } from './blueprint.ts'
 import { CAMERA_LIMITS, WorldCamera } from './camera.ts'
-import { daylight, skyColor } from './daylight.ts'
+import { Characters } from './characters.ts'
+import { daylight, sampleSky, type SkyPalette } from './daylight.ts'
 import { Environment } from './environment.ts'
 import { createIsland, type Island } from './island.ts'
-import type { Position } from './layout.ts'
 import { WorldSimulation, type WorldMember } from './simulation.ts'
 
 /** Frame-rate ceilings: ambient life is slow, so it never needs the display's full refresh rate. */
 export const FRAME_RATE = { focused: 30, background: 15 } as const
 const SHADOW_INTERVAL = 1000 / 15
 const PIXEL_BUDGET = 1_500_000
-const SUN_DAY = new Color('#fff0d5')
-const SUN_DUSK = new Color('#ffd3a0')
-const MOON = new Color('#a3c6f4')
-const SKY_DAY = new Color('#e2ede0')
-const SKY_NIGHT = new Color('#8baccd')
 
 export interface WorldStats { fps: number; frameMs: number; cpuMs: number; calls: number; triangles: number; pixelRatio: number }
 export type FloorView = 'all' | 'ground' | 'terrace'
@@ -52,10 +48,12 @@ export class WorldRenderer {
   readonly controls: OrbitControls
   readonly characters = new Characters()
   readonly environment = new Environment()
-  readonly sun = new DirectionalLight('#fff0d0', 3)
-  readonly ambient = new HemisphereLight('#e2ede0', '#aa9e88', 2.4)
-  private readonly firelight = new PointLight('#ffb961', 0, 7, 2)
-  private readonly cafeLight = new PointLight('#ffd6a0', 0, 8, 2)
+  readonly sun = new DirectionalLight('#fff3dc', 3)
+  readonly ambient = new HemisphereLight('#dfeef0', '#b5a387', 2.2)
+  private readonly firelight = new PointLight('#ffb961', 0, 7.5, 2)
+  private readonly cafeLight = new PointLight('#ffd6a0', 0, 8.5, 2)
+  private readonly studioLight = new PointLight('#ffdfa8', 0, 10, 2)
+  private readonly beaconLight = new PointLight('#ffd97a', 0, 9.5, 2)
   island: Island
   floor: FloorView = 'all'
   selected: string | undefined
@@ -81,9 +79,15 @@ export class WorldRenderer {
   private frames = 0
   private frameTimes: number[] = []
   private cpuTimes: number[] = []
-  private readonly backdrop = new Color()
-  private readonly table = new Mesh(new PlaneGeometry(250, 250), new MeshBasicMaterial({ color: '#dfeae4' }))
-  private readonly shadowFloor = new Mesh(new PlaneGeometry(48, 40), new ShadowMaterial({ color: '#233b39', opacity: 0.23 }))
+  private readonly skyPalette: SkyPalette = {
+    zenith: new Color(),
+    horizon: new Color(),
+    fog: new Color(),
+    sunColor: new Color(),
+    hemiSky: new Color(),
+    hemiGround: new Color(),
+  }
+  private readonly shadowFloor = new Mesh(new PlaneGeometry(140, 140), new ShadowMaterial({ color: '#1b3136', opacity: 0.2 }))
   private readonly ray = new Raycaster()
   private readonly pointer = new Vector2()
   private down: { x: number; y: number } | undefined
@@ -95,37 +99,55 @@ export class WorldRenderer {
   private previousContextLost = false
   private updatingControls = false
 
-  constructor(readonly canvas: HTMLCanvasElement, members: readonly WorldMember[], onSelect: (id: string) => void, onHover: (id: string | undefined) => void) {
+  constructor(
+    readonly canvas: HTMLCanvasElement,
+    members: readonly WorldMember[],
+    onSelect: (id: string) => void,
+    onHover: (id: string | undefined) => void,
+  ) {
     this.simulation = new WorldSimulation(members)
     this.rosterKey = members.map(member => member.id).join('\0')
     this.island = createIsland(this.simulation.stations)
-    this.environment.setBounds(this.island.minX)
+    this.environment.setBounds(this.island.minX, this.island.west)
     this.view.setBounds(this.island.minX, this.island.maxX)
     this.view.reset()
     this.renderer = new WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'low-power' })
     this.renderer.outputColorSpace = SRGBColorSpace
     this.renderer.toneMapping = ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.15
+    this.renderer.toneMappingExposure = 1.12
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = PCFSoftShadowMap
     this.renderer.shadowMap.autoUpdate = false
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.qualityRatio))
     this.sun.castShadow = true
     this.sun.shadow.mapSize.set(1024, 1024)
-    Object.assign(this.sun.shadow.camera, { left: -21, right: 21, top: 21, bottom: -21, near: 1, far: 75 })
+    Object.assign(this.sun.shadow.camera, { left: -22, right: 22, top: 22, bottom: -22, near: 1, far: 78 })
     this.sun.shadow.bias = -0.00035
     this.sun.shadow.normalBias = 0.035
     this.sun.shadow.radius = 2
-    this.sun.target.position.set(0, 0, 0)
-    this.table.rotation.x = -Math.PI / 2
-    this.table.position.y = -2.085
+    this.sun.target.position.set(1, 0, -0.5)
     this.shadowFloor.rotation.x = -Math.PI / 2
-    this.shadowFloor.position.set(4, -2.078, 0)
+    this.shadowFloor.position.set(4, -2.18, 0)
     this.shadowFloor.receiveShadow = true
     this.firelight.position.set(13.3, 1.25, 5.18)
     this.cafeLight.position.set(5.1, 2.7, -3.3)
-    this.scene.add(this.table, this.shadowFloor, this.island.group, this.characters.voxels.mesh, this.environment.group, this.sun, this.sun.target, this.ambient, this.firelight, this.cafeLight)
-    this.scene.fog = new Fog('#dfeae4', 65, 145)
+    this.studioLight.position.set(-4.5, 3.0, -7.2)
+    const lh = lighthouseAnchor(this.island.west)
+    this.beaconLight.position.set(lh.x, 3.25, lh.z)
+    this.scene.add(
+      this.shadowFloor,
+      this.island.group,
+      this.characters.voxels.mesh,
+      this.environment.group,
+      this.sun,
+      this.sun.target,
+      this.ambient,
+      this.firelight,
+      this.cafeLight,
+      this.studioLight,
+      this.beaconLight,
+    )
+    this.scene.fog = new Fog('#dfebe6', 68, 152)
     this.controls = new OrbitControls(this.view.camera, canvas)
     this.controls.target.copy(this.view.target)
     this.controls.enableDamping = true
@@ -200,11 +222,18 @@ export class WorldRenderer {
       this.island.group.removeFromParent()
       disposeObjects(this.island.group)
       this.island = createIsland(this.simulation.stations)
-      this.environment.setBounds(this.island.minX)
+      this.environment.setBounds(this.island.minX, this.island.west)
       this.view.setBounds(this.island.minX, this.island.maxX)
+      const lh = lighthouseAnchor(this.island.west)
+      this.beaconLight.position.set(lh.x, 3.25, lh.z)
       this.scene.add(this.island.group)
       this.island.upper.visible = this.floor !== 'ground'
     }
+    this.invalidate()
+  }
+
+  setTasks(tasks: readonly TeamTaskView[]): void {
+    this.simulation.setTasks(tasks)
     this.invalidate()
   }
 
@@ -326,11 +355,6 @@ export class WorldRenderer {
   private readonly tick = (now: number): void => {
     this.frame = undefined
     if (!this.visible || this.contextLost || this.disposed) return
-    // Between ceiling-paced frames the callback only re-arms itself. The
-    // deadline advances by whole intervals so refresh rates that do not divide
-    // the ceiling (75 Hz, 144 Hz) still average out to it.
-    // Input frames render at once, but only move the camera: the simulation
-    // still advances on the paced beat alone.
     const interval = 1000 / this.frameRate
     const due = this.lastRender === 0 || now - this.lastRender >= interval - 1
     if (!due && !this.urgent) {
@@ -381,21 +405,26 @@ export class WorldRenderer {
   /** Bring lights, water, residents and island life up to the simulation's present. */
   private compose(): void {
     const light = daylight(this.simulation.hour)
-    skyColor(light.light, light.dusk, this.backdrop)
-    this.scene.background = this.backdrop
-    ;(this.scene.fog as Fog).color.copy(this.backdrop)
-    this.table.material.color.copy(this.backdrop)
-    this.shadowFloor.material.opacity = 0.12 + light.light * 0.12
+    const sky = sampleSky(light, this.skyPalette)
+    this.scene.background = sky.fog
+    ;(this.scene.fog as Fog).color.copy(sky.fog)
+    this.shadowFloor.material.opacity = 0.05 + light.light * 0.15
     this.sun.position.copy(light.night ? light.moon : light.sun)
-    this.sun.position.y = Math.max(3, this.sun.position.y)
-    this.sun.intensity = light.night ? 1.2 : 1.1 + light.light * 2.1
-    this.sun.color.copy(light.night ? MOON : light.dusk > 0.4 ? SUN_DUSK : SUN_DAY)
-    this.ambient.intensity = 0.95 + light.light * 1.35
-    this.ambient.color.copy(light.night ? SKY_NIGHT : SKY_DAY)
-    this.firelight.intensity = (1 - light.light) * (7 + Math.sin(this.simulation.seconds * 4) * 0.6)
-    this.cafeLight.intensity = (1 - light.light) * 9
-    this.island.lights.visible = light.light < 0.65
-    this.environment.update(this.simulation, light, this.floor === 'ground')
+    this.sun.position.y = Math.max(9.5, this.sun.position.y)
+    this.sun.intensity = light.night ? 1.15 : 1.2 + light.light * 2.05
+    this.sun.color.copy(sky.sunColor)
+    this.ambient.intensity = 0.9 + light.light * 1.28
+    this.ambient.color.copy(sky.hemiSky)
+    this.ambient.groundColor.copy(sky.hemiGround)
+
+    const nightFactor = 1 - light.light
+    this.firelight.intensity = nightFactor * (7.5 + Math.sin(this.simulation.seconds * 4) * 0.6)
+    this.cafeLight.intensity = nightFactor * 8.5
+    this.studioLight.intensity = nightFactor * 7.2
+    this.beaconLight.intensity = nightFactor * (8.8 + Math.sin(this.simulation.seconds * 1.3) * 1.2)
+    this.island.lights.visible = light.light < 0.72
+
+    this.environment.update(this.simulation, light, sky, this.floor === 'ground')
     this.characters.draw(this.simulation.residents, this.simulation.seconds, this.selected, this.focus, this.floor)
   }
 
@@ -414,8 +443,6 @@ export class WorldRenderer {
     this.frameTimes = []
     this.cpuTimes = []
     this.onStats?.()
-    // Missing the ceiling while animating means the device is struggling:
-    // shed resolution first, then soft shadows and shadow-map resolution.
     if (!this.animating || this.stats.fps >= this.frameRate * 0.8 || now - this.lastQualityChange <= 2500) return
     this.lastQualityChange = now
     this.qualityRatio = Math.max(0.7, this.qualityRatio - 0.15)
@@ -429,7 +456,6 @@ export class WorldRenderer {
         }
       })
     }
-    // Once resolution is at its floor, stop paying for dynamic shadow passes.
     if (this.qualityRatio <= 0.7 && this.stats.fps < this.frameRate * 0.65) {
       this.renderer.shadowMap.enabled = false
       this.sun.castShadow = false

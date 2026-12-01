@@ -1,7 +1,7 @@
 /**
- * Two build halves from one package: the node library the Loader mounts as a
- * plugin row, and the browser closure-factory bundle the web shell loads as
- * `dsh-team/client`.
+ * Two build halves from one package: the lightweight node plugin the Loader
+ * mounts as a row, and the browser closure-factory bundle the web shell loads
+ * as `dsh-team/client`.
  *
  * The browser half runs inside the shell's frozen module table: a `require()`
  * the table cannot answer throws at boot, so every `@deepseek-ai` import in
@@ -16,28 +16,23 @@ import { transform } from 'lightningcss'
 const ID = 'dsh-team'
 
 /**
- * Specifiers the web shell shares into the frozen module table. Mirrors the
- * shell's own PLATFORM_MODULES (packages/client/web/src/platform.ts):
- * react, react-dom, cordis, ui-slots, and ui-primitives ONLY. Notably the
- * shell does NOT share @deepseek-ai/dsh-client-store — declaring it external
- * here makes the bundle's require throw at boot ("missed the module table")
- * and kills every UI surface of this plugin, so the store engine is inlined
- * via INLINE_SAFE instead.
+ * Specifiers the web shell shares into the frozen module table. Mirrors
+ * `@deepseek-ai/dsh-client-web`'s PLATFORM_MODULES in dsh 0.2.2-rc.5.
  */
 const PLATFORM_MODULES = [
-  'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', '@deepseek-ai/cordis',
+  'react', 'react/jsx-runtime', 'react-dom', 'react-dom/client',
+  '@deepseek-ai/cordis',
+  'zod', '@tanstack/react-virtual',
+  '@deepseek-ai/dsh-client-store',
   '@deepseek-ai/dsh-client-ui-slots',
   '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-dockkit',
 ] as const
 
 const CLIENT_EXTERNALS: readonly string[] = [...PLATFORM_MODULES]
 
-/**
- * Pure libraries with no cross-plugin runtime identity, safe to inline.
- * dsh-client-store qualifies: its snapshot-store engine (zustand/vanilla +
- * immer) keeps no global registry, so a per-plugin copy behaves identically.
- */
-const INLINE_SAFE = /^@deepseek-ai\/dsh-(host-apiproxy|session|llm|tools|brand|session-projection|client-store)(\/|$)/
+/** Pure wire-type / helper libraries with no cross-plugin runtime identity. */
+const INLINE_SAFE = /^@deepseek-ai\/dsh-(session|llm|brand|session-projection|util-values)(\/|$)/
 
 const CSS_VIRTUAL_PREFIX = '\0dsh-css:'
 const CSS_VIRTUAL_SUFFIX = '.mjs'

@@ -1,135 +1,74 @@
 /**
- * The team vocabulary shared by the host half and the browser half: the
- * durable projection value, the mailbox message source, and the relationship
- * model. Types only — the browser bundle imports this module type-only, so it
- * must never grow a runtime import of a host package.
+ * Pure client-safe contracts shared between the lightweight host plugin and
+ * the browser voxel world. Aligned directly with DeepSeek Harness 0.2.2's
+ * native `@deepseek-ai/dsh-agent-team` and `@deepseek-ai/dsh-subagent` types.
  *
  * @module dsh-team/contract
  */
 
-/** The two relationship levels between the leader and a teammate. */
-export type TeamRelation = 'managed' | 'peer'
+/** Kind of inter-agent activity captured in the mailbox feed. */
+export type TeamMessageKind = 'message' | 'settled' | 'delegated'
 
-/** Lifecycle of one shared task. */
-export type TeamTaskStatus = 'pending' | 'active' | 'done'
-
-/** What kind of traffic one mailbox row records. */
-export type TeamMessageKind =
-  /** Content one member addressed to another through `team_send`. */
-  | 'message'
-  /** A teammate's own result, delivered through the continuation settlement message. */
-  | 'report'
-  /** The runtime's account of a teammate's activation ending. */
-  | 'settled'
-
-/** One teammate as the leader's log records it. */
-export interface TeamMemberView {
-  /** The teammate's session id; the address every team tool takes. */
-  readonly memberId: string
-  readonly name: string
-  readonly role?: string
-  readonly relation: TeamRelation
-  /** Model route recorded at spawn, when the leader overrode its own. */
-  readonly model?: string
-  /** Provider-owned reasoning effort recorded at spawn, when one was requested. */
-  readonly effort?: string
-  /** Epoch ms of the spawn that added this member. */
-  readonly joinedAt: number
-}
-
-/** One shared task. */
-export interface TeamTaskView {
-  readonly taskId: string
-  readonly title: string
-  /** Assigned teammate; absent means unassigned (leader-held). */
-  readonly assigneeId?: string
-  readonly status: TeamTaskStatus
-  /** Closing note recorded by whoever moved the task to `done`. */
-  readonly note?: string
-}
-
-/**
- * One mailbox row. `from`/`to` absent means the leader — the projection is
- * served per session, so the owning session needs no id of its own.
- */
+/** One inter-agent message, delegation, or completion notice in the team feed. */
 export interface TeamMessageView {
   readonly messageId: string
+  /** Sender session id or agent path; absent means the root session (lead). */
   readonly from?: string
+  /** Recipient session id or agent path; absent means the root session (lead). */
   readonly to?: string
   readonly kind: TeamMessageKind
   readonly text: string
   readonly time: number
-  /**
-   * Depth of this delivery in its conversation chain: 0 is a message the
-   * leader started, and every teammate-to-teammate relay adds one. A row
-   * without it was written before the plugin recorded chains.
-   */
-  readonly hop?: number
 }
 
-/**
- * One entry of the team's shared workspace, as the leader's log last recorded
- * it. Only the shared area is ever projected: a member's private pad stays
- * private, including from this panel.
- */
-export interface TeamBoardEntryView {
-  readonly key: string
-  /** Session id of the member that wrote it last. */
-  readonly authorId: string
-  readonly authorName: string
-  readonly updatedAt: number
-  /** First non-empty line, bounded — the projection never carries note bodies. */
-  readonly preview: string
-}
-
-/** The durable team state folded from one leader session's log. */
-export interface TeamView {
-  /** True once a spawn settled and the team was not ended afterwards. */
-  readonly active: boolean
-  readonly members: readonly TeamMemberView[]
-  readonly tasks: readonly TeamTaskView[]
-  /** Bounded newest-last mailbox feed of leader-visible traffic. */
+/** Durable read-only activity projection served from a root session's log. */
+export interface TeamActivityView {
   readonly messages: readonly TeamMessageView[]
-  /**
-   * The shared workspace as of the last time the leader read or wrote it.
-   * Teammates write straight to the durable workspace, which no session log
-   * records, so this index is a snapshot rather than a live view.
-   */
-  readonly board: readonly TeamBoardEntryView[]
-  /** When that snapshot was taken; absent while the leader has never looked. */
-  readonly boardAt?: number
 }
 
-/** The empty value every session without a team folds to. */
-export const EMPTY_TEAM_VIEW: TeamView = { active: false, members: [], tasks: [], messages: [], board: [] }
-
-/**
- * One delivery's place in a conversation chain. A chain begins whenever the
- * leader addresses a teammate and grows by one hop with every relay a teammate
- * makes off the message it is working from; escalation to the leader always
- * ends it. The pair is what bounds a peer conversation mechanically instead of
- * by prompt — see `src/service.ts`.
- */
-export interface TeamChain {
-  /** Identity of the conversation this delivery belongs to (per leader, per process). */
-  readonly chainId: string
-  /** Relays between the chain's first delivery and this one. */
-  readonly hop: number
+/** Empty activity view before any subagent communication has happened. */
+export const EMPTY_TEAM_ACTIVITY: TeamActivityView = {
+  messages: [],
 }
 
-/**
- * Durable attribution for one team mailbox delivery, carried by the recipient's
- * own `user/message` event so the sender survives persistence on both sides.
- */
-export interface TeamMessageSource extends TeamChain {
-  readonly kind: 'team-message'
-  /** A message another agent addressed to this one (`relay` context form). */
-  readonly form: 'relay'
-  /** Session id of the sending member, or of the leader. */
-  readonly senderSessionId: string
-  /** Display name of the sender at delivery time. */
-  readonly senderName: string
+/** Subagent lifecycle mode as reported by `subagentCatalog`. */
+export type TeamMemberMode = 'continuable' | 'one-shot' | 'external' | 'unknown'
+
+/** One resident subagent discovered from the native `subagentCatalog` tree. */
+export interface TeamMemberView {
+  readonly memberId: string
+  /** Short local name (e.g. `reviewer`), or fallback id when unnamed. */
+  readonly name: string
+  /** Slash-separated agent path from the root (e.g. `reviewer/checker`). */
+  readonly fullPath: string
+  /** Creation task label recorded in the parent catalog. */
+  readonly label?: string
+  /** Direct creator session id in the subagent tree. */
+  readonly parentId: string
+  /** Depth beneath the root session (`1` for direct children). */
+  readonly depth: number
+  readonly mode: TeamMemberMode
+  readonly createdAt: number
+  /** True when the latest closed turn completed normally (from `subagentTiming`). */
+  readonly completed?: boolean
+  /** Accumulated active milliseconds from `subagentTiming`. */
+  readonly durationMs?: number
 }
 
-/** The projection key this plugin owns. */
-export const TEAM_PROJECTION_KEY = 'team'
+/** Visible task lifecycle states from native `@deepseek-ai/dsh-agent-team`. */
+export type TeamTaskStatus = 'pending' | 'in_progress' | 'completed'
+
+/** Client-ready shared task matching native `@deepseek-ai/dsh-agent-team`. */
+export interface TeamTaskView {
+  readonly id: string
+  readonly revision: number
+  readonly subject: string
+  readonly description: string
+  readonly status: TeamTaskStatus
+  readonly ownerId?: string
+  readonly ownerName?: string
+  readonly blockedBy: readonly string[]
+  readonly writeScopes: readonly string[]
+  readonly ready: boolean
+  readonly writeScopeWarnings: readonly string[]
+}
